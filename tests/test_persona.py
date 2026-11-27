@@ -1,10 +1,9 @@
-from pathlib import Path
-
 import pytest
 
 from app.core.persona import ConversationAudience, load_personality
+from tests.helpers import TEST_PERSONALITY_PATH
 
-PERSONALITY_PATH = Path(__file__).parents[1] / "personality.md"
+PERSONALITY_PATH = TEST_PERSONALITY_PATH
 
 
 def _normalise(text: str) -> str:
@@ -60,12 +59,8 @@ def test_persona_contains_yues_identity_disclosure_rules() -> None:
     assert "answer truthfully" in owner
 
 
-def test_profile_is_a_clean_slate_with_updated_birthday_and_role() -> None:
+def test_synthetic_profile_content_is_preserved() -> None:
     personality = _normalise(load_personality(PERSONALITY_PATH))
 
-    assert "2026-11-01" in personality
-    assert "Tanjiro's daughter" in personality
-    assert "No inherited routine or history" in personality
-    assert "Queen of Vampires" not in personality
-    assert "Ruhi" not in personality
-    assert "2007-11-01" not in personality
+    assert "SYNTHETIC_TEST_PERSONA_PROFILE" in personality
+    assert "contains no owner identity" in personality

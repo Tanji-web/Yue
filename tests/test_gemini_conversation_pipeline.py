@@ -13,7 +13,7 @@ from app.core.service import ConversationService
 from app.database.connection import Database
 from app.inference.gemini import GeminiAdapter
 from app.inference.privacy import DataClassification
-from tests.helpers import FakeVault
+from tests.helpers import TEST_PERSONALITY_PATH, FakeVault
 
 _SYNTHETIC_PROMPT = "In one sentence, explain why sunlight makes the sky look blue."
 _SYNTHETIC_RESPONSE = (
@@ -96,7 +96,7 @@ async def conversation_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
     settings = Settings(
         _env_file=None,
-        personality_path=Path(__file__).parents[1] / "personality.md",
+        personality_path=TEST_PERSONALITY_PATH,
         gemini_model="gemini-3.1-flash-lite",
         **_test_only_provider_settings(),
     )

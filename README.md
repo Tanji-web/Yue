@@ -66,6 +66,7 @@ flowchart TD
 - `app/security/` — encryption vault, credential-store integration, and encrypted migration bundles.
 - `app/telegram/` — MTProto connection, owner pairing, access checks, consent records, privacy notices, and the private text listener.
 - `tests/` — unit and integration-style tests using controlled fixtures and mocked provider calls; the test suite does not require a live Telegram login or make live Gemini requests.
+  Tests use the generic synthetic persona at `tests/fixtures/personality.md`; an operator’s local `personality.md` stays private and is not required by CI.
 - `deploy/` and `scripts/` — Linux service and maintenance assets. Treat these as deployment-readiness material until the target host has been independently tested.
 
 ## Privacy and security model

@@ -8,7 +8,7 @@ from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
 from app.database.connection import Database
 from app.inference.base import ProviderRequestError
-from tests.helpers import FakeVault
+from tests.helpers import TEST_PERSONALITY_PATH, FakeVault
 
 
 class FakeInference:
@@ -59,7 +59,7 @@ def _approved_test_provider_settings() -> dict[str, object]:
 async def service(tmp_path: Path):
     settings = Settings(
         _env_file=None,
-        personality_path=Path(__file__).parents[1] / "personality.md",
+        personality_path=TEST_PERSONALITY_PATH,
         **_approved_test_provider_settings(),
     )
     db = Database(tmp_path / "service.sqlite3", FakeVault())
@@ -326,7 +326,7 @@ async def test_default_gemini_consumer_profile_blocks_owner_content(service) -> 
 
     settings = Settings(
         _env_file=None,
-        personality_path=Path(__file__).parents[1] / "personality.md",
+        personality_path=TEST_PERSONALITY_PATH,
     )
     app = ConversationService(
         settings=settings,
@@ -656,7 +656,7 @@ async def test_public_only_profile_blocks_owner_personal_content_before_provider
     settings_values["outbound_allowed_classifications"] = "public"
     settings = Settings(
         _env_file=None,
-        personality_path=Path(__file__).parents[1] / "personality.md",
+        personality_path=TEST_PERSONALITY_PATH,
         **settings_values,
     )
     db = Database(tmp_path / "public-only-owner.sqlite3", FakeVault())
@@ -693,7 +693,7 @@ async def test_public_only_profile_blocks_third_party_content_even_with_context_
     settings_values["outbound_allowed_classifications"] = "public"
     settings = Settings(
         _env_file=None,
-        personality_path=Path(__file__).parents[1] / "personality.md",
+        personality_path=TEST_PERSONALITY_PATH,
         **settings_values,
     )
     db = Database(tmp_path / "public-only-guest.sqlite3", FakeVault())
