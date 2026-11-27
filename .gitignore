@@ -1,0 +1,70 @@
+# Local configuration (keep the safe template .env.example in Git)
+.env
+.env.*
+!.env.example
+
+# Python environments, caches, and editor files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private local state and credentials
+data/
+backups/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.db-shm
+*.db-wal
+*.session
+*.session-*
+credentials.json*
+secrets/
+logs/
+*.log
+*.bak
+*.backup
+*.pem
+*.p12
+*.pfx
+*.key
+id_rsa*
+id_ed25519*
+
+# Deployment and encrypted migration artifacts
+dist/
+*.yuebundle
+*.enc
+*.cred
+
+# Owner-specific persona and private project material
+/personality.md
+/Details.md
+/Yue_Personality_Questionnaire*.txt
+
+# Internal rollout notes, patch overlays, and superseded project documents.
+# These remain in the owner's working copy but are not part of the initial repository push.
+/IMPLEMENTATION_STATUS.md
+/CHANGELOG.md
+/PATCH_*.md
+/DEPLOYMENT_AZURE_STUDENT.md
+/deploy/azure/yue.env.example
+/MTProto_Migration.md
+/Requirements.md
+/System_Design.md
+/Tech_Stack.md
+/PROVIDER_GUIDE.md
+/GEMINI_*.md
+/MEMORY_LIFECYCLE.md
