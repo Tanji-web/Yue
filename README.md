@@ -2,7 +2,7 @@
 
 **An owner-first Telegram AI assistant with encrypted local conversation storage, explicit consent controls, persistent memory, and replaceable inference providers.**
 
-> **Project status:** Experimental personal project. The current Telegram runtime is a private, single-owner, text-only pilot. Yue is not currently a public, multi-user Telegram bot and has not undergone an independent security audit.
+> **Project status:** Experimental personal project. The owner-private text pilot remains the default. Optional selected guest DMs and selected Telegram groups are implemented behind independent owner allowlists and participant consent gates; they are dormant when the allowlists are empty. Yue is not a public, unrestricted Telegram bot and has not undergone an independent security audit.
 
 Yue is a Python application built around a local conversation and memory layer. It can run as an interactive terminal assistant or connect to Telegram through **MTProto** using a Telegram user account. Model inference is provider-pluggable: the application defaults to a deterministic, no-network mock provider, while external providers can be selected after their privacy configuration has been reviewed.
 
@@ -16,14 +16,16 @@ Yue is a Python application built around a local conversation and memory layer. 
 | Conversation history | Implemented | SQLite-backed, with message and memory text encrypted before database writes. |
 | Persistent memory | Implemented | Create, list, edit, retrieve, and delete memories; sensitive memories are local-only and excluded from model context. |
 | Inference providers | Implemented | Deterministic local mock, Google Gemini Developer API, and an OpenRouter adapter. No automatic provider fallback is configured. |
-| Telegram connection | Implemented for a restricted pilot | Telethon/MTProto, one paired owner, private incoming text only. This is not a Bot API integration. |
-| Telegram consent | Implemented | Local-storage consent and external-AI consent are separate, versioned, persisted grants. |
+| Telegram connection | Implemented for restricted pilots | Telethon/MTProto user account, paired owner, plus optional owner-selected guest DMs and groups. This is not a Bot API integration. |
+| Owner-private Telegram consent | Implemented | Separate, versioned local-storage and external-AI grants. |
+| Selected guest DMs | Experimental / opt-in | Only positive user IDs explicitly allowlisted by the owner; each DM requires local-storage and external-AI consent. |
+| Selected groups | Experimental / opt-in | Only negative group IDs allowlisted by the owner; an administrator must approve the group and each participant must opt in for that group. |
 | Local terminal image analysis | Available behind explicit action and privacy checks | Requires an image-capable provider. Selected images may leave the device if the provider gate permits the request. Telegram image handling is not enabled. |
 | Linux migration and service assets | Experimental / readiness work | Encrypted migration-bundle and systemd assets exist; a production deployment and recovery process still need owner-side validation. |
 
 ### Telegram pilot boundaries
 
-The current listener accepts only **new private text messages from the paired owner**. It does not process group chats, channels, guest DMs, media, images, stickers, voice notes, video, historical backfill, or proactive messages. These are intentional scope limits, not features that should be assumed to work.
+The owner-private listener accepts only new private text messages from the paired owner. Optional guest-DM and group handlers are registered only for explicitly configured allowlists. They remain dormant when those allowlists are empty. Channels, media, images, stickers, voice notes, video, history backfill, catch-up and proactive messaging remain disabled.
 
 The consent flow separates permission to store content locally from permission to send content to an external AI provider:
 
@@ -38,6 +40,29 @@ The consent flow separates permission to store content locally from permission t
 | `/help`, `/about`, `/status` | Show help, pilot information, and current status. |
 
 Revoking consent prevents future processing. It cannot recall content already transmitted to an external provider or erase provider-side records. The same caveat applies to deletion from the active local database: backups and filesystem snapshots are separate copies and need their own retention process.
+
+### Selected group pilot
+
+Group processing is deliberately narrower than a general group chatbot:
+
+- The owner must add the group's **negative Telegram ID** to `TELEGRAM_ALLOWED_GROUP_IDS`. No other group is eligible.
+- A group owner/administrator must verify the group's description discloses Yue's AI presence and the message-processing boundary, then send `/yue-approve` in that group.
+- Each participant who wants Yue to process their messages must read `/yue-privacy` and send `/yue-enable` in that group. This single group-specific action covers encrypted local storage and the currently disclosed Google Gemini Paid API processing.
+- Yue responds only to that opted-in participant's text when they directly mention Yue or reply to one of Yue's messages. Both triggers are supported.
+- Yue keeps the same shared core personality in groups and selected guest DMs; only owner-specific relationship framing and private memories are isolated. In groups, the configured owner is identified internally as `Verified owner (Dad)`, and no other participant is addressed as Dad. Brief expressive stage directions remain optional when contextually appropriate.
+- Ordinary group conversation, messages from non-opted-in participants, media, attachments, stickers, voice, video, and history backfill are not stored or sent for inference. No full member roster is collected.
+- `/yue-stop` revokes that participant's group opt-in and deletes the entire locally stored group transcript and any group-derived memories. `/yue-revoke` lets an administrator revoke the group's approval and clear its local transcript. Content already sent to Google cannot be recalled.
+- The first v1.7 database upgrade deletes legacy group roster snapshots, old group consent rows, prior group transcripts and memories derived from those old group scopes. Owner-private and guest-DM history are preserved; this one-time migration is recorded.
+
+Suggested group description text (adapt it before adding Yue):
+
+> Yue is an AI-powered assistant in this group. This integration is intended only for eligible adult audiences and must not be used where the Gemini API client is directed to or likely to be accessed by people under 18. Only text messages that a member sends when directly mentioning or replying to Yue after individually opting in with `/yue-enable` may be stored encrypted locally and included with opted-in group context in a request to the operator's Google Gemini Paid API to generate a reply. Ordinary messages and messages from non-opted-in members are ignored. Read `/yue-privacy` for details; use `/yue-stop` to withdraw. Withdrawal deletes the locally stored group transcript. The operator must also verify that this application is being used for a permitted professional or business purpose, not consumer use.
+
+Group pilot commands: `/yue-privacy`, `/yue-approve`, `/yue-status`, `/yue-revoke`, `/yue-enable`, and `/yue-stop`. The group handler currently supports only the external Google Gemini Paid API and fails closed if another provider is selected or the provider policy does not allow `third_party` data. Google's current Gemini API Additional Terms restrict API use to professional or business purposes (not consumer use), require the developer to be at least 18, and prohibit API clients directed towards or likely to be accessed by under-18s. Do not set the operator attestations to unlock this path unless those conditions genuinely apply to the project and intended audience; the application does not verify ages.
+
+### Selected guest DMs
+
+The owner may separately allowlist positive Telegram user IDs with `TELEGRAM_ALLOWED_DM_USER_IDS`. Each guest DM uses its own `/start` or `/privacy`, `/consent`, `/ai-privacy`, `/ai-consent`, `/ai-stop`, and `/stop` flow. A group allowlist does not authorize a private DM, and a guest-DM allowlist does not authorize a group. Unknown users are ignored before their message text is inspected.
 
 ## Architecture
 
@@ -169,7 +194,7 @@ The listener remains blocked unless the Telegram policy-clearance setting has be
 uv run companion telegram listen-private
 ```
 
-In the paired private chat, review `/start` and `/ai-privacy` and grant each permission separately. Do not enable group or guest access by changing allowlists: group processing is not implemented in this pilot and requires its own design, permissions, and per-person consent controls.
+In the paired private chat, review `/start` and `/ai-privacy` and grant each permission separately. Keep `TELEGRAM_ALLOWED_DM_USER_IDS` and `TELEGRAM_ALLOWED_GROUP_IDS` empty until you deliberately configure selected users or groups and have reviewed `GROUP_PILOT.md`.
 
 ## Development and tests
 
@@ -194,7 +219,7 @@ Planned work, not currently enabled in Telegram:
 - Image and sticker understanding in Telegram.
 - Voice-note/audio understanding.
 - Voice responses and, separately, live voice-chat participation.
-- Any guest or group functionality, only after a dedicated access model, policy review, group-owner permission, and informed consent from affected participants.
+- Expand selected guest/group pilots only after real-world testing, policy review, and operational monitoring.
 - Further deployment hardening and operational recovery testing.
 
 The roadmap is subject to change. A planned item should not be interpreted as an available capability.

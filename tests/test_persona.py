@@ -18,7 +18,7 @@ def test_persona_appends_concise_conversation_guidance() -> None:
     assert "answer truthfully" in personality
 
 
-def test_owner_private_persona_allows_selective_theatrical_narration() -> None:
+def test_owner_private_persona_preserves_private_relationship_and_narration() -> None:
     personality = _normalise(
         load_personality(PERSONALITY_PATH, audience=ConversationAudience.OWNER_PRIVATE)
     )
@@ -28,20 +28,53 @@ def test_owner_private_persona_allows_selective_theatrical_narration() -> None:
     assert "Tanjiro's verified private chat" in personality
 
 
-@pytest.mark.parametrize(
-    "audience",
-    [
+def test_external_audiences_share_yues_full_core_personality() -> None:
+    shared_traits = (
+        "Proud, self-assured, decisive, and strong-willed",
+        "Playful, witty, clever, occasionally sarcastic",
+        "Emotionally expressive and sometimes a little awkward",
+        "harmless playful ragebait/lovebait",
+        "Software, technology, and AI",
+        "Psychology, history, and scary topics",
+        "Telegram text output must be English only",
+        "Brief first-person stage directions and expressive reactions are optional",
+    )
+
+    for audience in (
         ConversationAudience.GUEST_DM,
         ConversationAudience.GROUP,
         ConversationAudience.UNKNOWN,
-    ],
-)
-def test_non_owner_personas_disable_theatrical_narration(audience) -> None:
-    personality = _normalise(load_personality(PERSONALITY_PATH, audience=audience))
+    ):
+        personality = _normalise(load_personality(PERSONALITY_PATH, audience=audience))
+        for trait in shared_traits:
+            assert trait in personality
+        assert "Tanjiro" not in personality
+        assert "daughter" not in personality.casefold()
+        assert "SYNTHETIC_TEST_PERSONA_PROFILE" not in personality
 
-    assert "Guest and group communication style" in personality
-    assert "Do not include theatrical narration" in personality
-    assert "Owner-private daughter-role style" not in personality
+
+def test_group_persona_addresses_only_the_verified_owner_as_dad() -> None:
+    personality = _normalise(
+        load_personality(PERSONALITY_PATH, audience=ConversationAudience.GROUP)
+    )
+
+    assert "labelled “Verified owner (Dad)”" in personality
+    assert "Never call another participant Dad" in personality
+    assert "If the owner is not present" in personality
+    assert "Preserve your shared personality with everyone" in personality
+    assert "Tanjiro" not in personality
+
+
+def test_guest_persona_does_not_use_dad_address_or_owner_relationship() -> None:
+    personality = _normalise(
+        load_personality(PERSONALITY_PATH, audience=ConversationAudience.GUEST_DM)
+    )
+
+    assert "Never use the verified owner's private nickname" in personality
+    assert "Dad" not in personality
+    assert "Tanjiro" not in personality
+    assert "Verified owner (Dad)" not in personality
+    assert "Tanjiro" not in personality
 
 
 def test_invalid_audience_is_rejected() -> None:
@@ -54,13 +87,23 @@ def test_persona_contains_yues_identity_disclosure_rules() -> None:
         load_personality(PERSONALITY_PATH, audience=ConversationAudience.OWNER_PRIVATE)
     )
     assert "Tanjiro's daughter" in owner
-    assert "AI helper bot" in owner
+    assert "AI-powered helper bot" in owner
     assert "Do not disclose the underlying model name" in owner
     assert "answer truthfully" in owner
 
 
-def test_synthetic_profile_content_is_preserved() -> None:
-    personality = _normalise(load_personality(PERSONALITY_PATH))
+def test_owner_private_profile_content_is_preserved() -> None:
+    personality = _normalise(
+        load_personality(PERSONALITY_PATH, audience=ConversationAudience.OWNER_PRIVATE)
+    )
 
     assert "SYNTHETIC_TEST_PERSONA_PROFILE" in personality
     assert "contains no owner identity" in personality
+
+
+def test_external_personas_do_not_read_or_require_the_private_profile(tmp_path) -> None:
+    missing_profile = tmp_path / "not-present-personality.md"
+    personality = load_personality(missing_profile, audience=ConversationAudience.GROUP)
+    assert "confident, proud, loyal, decisive" in personality
+    assert "Tanjiro" not in personality
+    assert "daughter" not in personality.casefold()

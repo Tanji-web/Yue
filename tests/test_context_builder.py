@@ -52,5 +52,38 @@ def test_owner_history_is_labelled_but_guest_transcript_is_unchanged() -> None:
     assert "Yue: Yes, the provider responded." in owner_transcript
     assert "actual locally stored message records" not in guest_transcript
     assert guest_transcript == (
-        "Shaurya: We finished the first live test.\n\nYue: Yes, the provider responded."
+        "User: We finished the first live test.\n\nYue: Yes, the provider responded."
     )
+
+
+def test_group_transcript_uses_pseudonyms_without_exposing_telegram_ids() -> None:
+    history = [
+        {"role": "user", "content": "First participant message.", "telegram_user_id": 201},
+        {"role": "assistant", "content": "Yue reply."},
+        {"role": "user", "content": "Second participant message.", "telegram_user_id": 202},
+    ]
+
+    transcript = build_transcript(history, char_budget=1000)
+
+    assert "Group participant 1: First participant message." in transcript
+    assert "Group participant 2: Second participant message." in transcript
+    assert "201" not in transcript
+    assert "202" not in transcript
+
+
+def test_group_transcript_labels_only_verified_owner_as_dad() -> None:
+    history = [
+        {"role": "user", "content": "Dad's synthetic group message.", "telegram_user_id": 100},
+        {"role": "user", "content": "A participant's synthetic message.", "telegram_user_id": 201},
+        {"role": "assistant", "content": "Yue's synthetic group reply."},
+        {"role": "user", "content": "Another participant message.", "telegram_user_id": 202},
+    ]
+
+    transcript = build_transcript(history, char_budget=1000, group_owner_user_id=100)
+
+    assert "Verified owner (Dad): Dad's synthetic group message." in transcript
+    assert "Group participant 1: A participant's synthetic message." in transcript
+    assert "Group participant 2: Another participant message." in transcript
+    assert "100" not in transcript
+    assert "201" not in transcript
+    assert "202" not in transcript

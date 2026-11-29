@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,14 +43,26 @@ class FakeEvents:
 
 class FakeUser:
     id = 999_000
+    username = "YueTestBot"
 
 
 class FakeMessage:
-    def __init__(self, message_id: int, text: str = "", *, media=None, date=None) -> None:
+    def __init__(
+        self,
+        message_id: int,
+        text: str = "",
+        *,
+        media=None,
+        date=None,
+        reply_to_msg_id=None,
+        entities=None,
+    ) -> None:
         self.id = message_id
         self.message = text
         self.media = media
         self.date = date or (datetime.now(UTC) + timedelta(minutes=1))
+        self.reply_to_msg_id = reply_to_msg_id
+        self.entities = entities or []
 
 
 class FakeEvent:
@@ -64,14 +77,34 @@ class FakeEvent:
         out: bool = False,
         media=None,
         date=None,
+        is_group: bool = False,
+        is_channel: bool = False,
+        reply_to_msg_id: int | None = None,
+        reply_target=None,
+        entities=None,
+        chat_title: str = "Synthetic group",
     ) -> None:
         self.sender_id = sender_id
         self.chat_id = chat_id
         self.raw_text = text
         self.is_private = is_private
+        self.is_group = is_group
+        self.is_channel = is_channel
         self.out = out
-        self.message = FakeMessage(message_id, text, media=media, date=date)
+        self.message = FakeMessage(
+            message_id,
+            text,
+            media=media,
+            date=date,
+            reply_to_msg_id=reply_to_msg_id,
+            entities=entities,
+        )
+        self.reply_target = reply_target
+        self.chat = SimpleNamespace(title=chat_title)
         self.replies: list[str] = []
+
+    async def get_reply_message(self):
+        return self.reply_target
 
     async def reply(self, text: str) -> None:
         self.replies.append(text)
@@ -84,6 +117,7 @@ class FakeClient:
         self.events_to_emit = events_to_emit or []
         self.pairing_event = pairing_event
         self.handler = None
+        self.handlers = []
         self.event_builder = None
         self.disconnected = False
 
@@ -93,20 +127,34 @@ class FakeClient:
     async def get_me(self):
         return FakeUser()
 
+    async def get_permissions(self, chat_id, user_id):
+        return SimpleNamespace(is_admin=True, is_creator=False)
+
     def add_event_handler(self, handler, event) -> None:
         self.handler = handler
+        self.handlers.append((handler, event))
         self.event_builder = event
         if self.pairing_event is not None:
             asyncio.create_task(handler(self.pairing_event))
 
     def remove_event_handler(self, handler) -> None:
-        assert handler is self.handler
-        self.handler = None
+        self.handlers = [
+            (registered, event) for registered, event in self.handlers if registered is not handler
+        ]
+        self.handler = self.handlers[-1][0] if self.handlers else None
 
     async def run_until_disconnected(self) -> None:
-        assert self.handler is not None
-        for event in self.events_to_emit:
-            await self.handler(event)
+        assert self.handlers
+        for incoming in self.events_to_emit:
+            for handler, builder in tuple(self.handlers):
+                chats = builder.kwargs.get("chats")
+                if chats is not None:
+                    allowed = {chats} if isinstance(chats, int) else set(chats)
+                    if incoming.chat_id not in allowed:
+                        continue
+                if builder.kwargs.get("incoming") and getattr(incoming, "out", False):
+                    continue
+                await handler(incoming)
 
     async def disconnect(self) -> None:
         self.disconnected = True
@@ -564,3 +612,531 @@ def test_private_message_without_local_consent_is_not_stored(tmp_path) -> None:
     assert event.replies == []
     assert provider.calls == []
     assert asyncio.run(database.message_count()) == 0
+
+
+def test_allowlisted_guest_dm_requires_both_consents_and_uses_third_party_gate(tmp_path) -> None:
+    guest_id = 300
+    events = [
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/start", message_id=201),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/consent", message_id=202),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-privacy", message_id=203),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-consent", message_id=204),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="Hello Yue", message_id=205),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_dm_user_ids=str(guest_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "allowlisted" in events[0].replies[0]
+    assert "Local-storage consent recorded" in events[1].replies[0]
+    assert "Google Gemini" in events[2].replies[0]
+    assert "Separate external-AI consent" in events[3].replies[0]
+    assert events[4].replies == [provider.response]
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["data_classification"] is DataClassification.THIRD_PARTY
+    assert asyncio.run(database.message_count()) == 2
+
+    async def origins():
+        async with database.connection() as db:
+            cursor = await db.execute(
+                "SELECT owner_id, chat_id, telegram_user_id, telegram_message_id "
+                "FROM telegram_message_origins"
+            )
+            return [tuple(row) for row in await cursor.fetchall()]
+
+    assert asyncio.run(origins()) == [(200, guest_id, guest_id, 205)]
+
+
+def test_group_requires_owner_allowlist_admin_approval_and_individual_opt_in(tmp_path) -> None:
+    group_id = -300
+    participant_id = 201
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-privacy",
+            message_id=301,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=302,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=303,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=304,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="Hello @YueTestBot, can you help?",
+            message_id=305,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="What about this?",
+            message_id=306,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+            reply_to_msg_id=305,
+            reply_target=SimpleNamespace(sender_id=FakeUser.id, chat_id=group_id),
+        ),
+        FakeEvent(
+            sender_id=202,
+            chat_id=group_id,
+            text="Hello @YueTestBot",
+            message_id=307,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="ordinary chatter is ignored",
+            message_id=308,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "AI-powered Telegram assistant" in events[0].replies[0]
+    assert "approved for Yue's controlled pilot" in events[1].replies[0]
+    assert "Please read this notice" in events[2].replies[0]
+    assert "Your opt-in is active" in events[3].replies[0]
+    assert events[4].replies == [provider.response]
+    assert events[5].replies == [provider.response]
+    assert "I haven't stored or sent your message" in events[6].replies[0]
+    assert events[7].replies == []
+    assert len(provider.calls) == 2
+    assert all(
+        call["data_classification"] is DataClassification.THIRD_PARTY
+        and call["third_party_context_consent"] is True
+        for call in provider.calls
+    )
+    assert asyncio.run(database.message_count()) == 4
+
+    async def verify_history_and_origins():
+        history = await database.recent_messages(conversation_key=f"group:telegram:{group_id}")
+        async with database.connection() as db:
+            cursor = await db.execute(
+                "SELECT owner_id, chat_id, telegram_user_id, telegram_message_id "
+                "FROM telegram_message_origins ORDER BY telegram_message_id"
+            )
+            origins = [tuple(row) for row in await cursor.fetchall()]
+            cursor = await db.execute("SELECT COUNT(*) FROM telegram_chat_members")
+            legacy_roster_rows = int((await cursor.fetchone())[0])
+        return history, origins, legacy_roster_rows
+
+    history, origins, legacy_roster_rows = asyncio.run(verify_history_and_origins())
+    assert legacy_roster_rows == 0
+    assert [item["content"] for item in history if item["role"] == "user"] == [
+        "Hello @YueTestBot, can you help?",
+        "What about this?",
+    ]
+    assert origins == [
+        (200, group_id, participant_id, 305),
+        (200, group_id, participant_id, 306),
+    ]
+
+
+def test_group_participant_withdrawal_deletes_entire_group_context(tmp_path) -> None:
+    group_id = -300
+    participant_id = 201
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=401,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=402,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=403,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot remember this synthetic topic",
+            message_id=404,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-stop",
+            message_id=405,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, _provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "Your opt-in is active for this group." in events[2].replies[0]
+    assert "deleted the entire locally stored group transcript" in events[4].replies[0]
+    assert asyncio.run(database.message_count()) == 0
+
+    async def is_still_enabled():
+        from app.telegram.group_access import TelegramGroupRepository
+
+        return await TelegramGroupRepository(database).participant_enabled(
+            owner_id=200,
+            group_id=group_id,
+            telegram_user_id=participant_id,
+            chat_type="supergroup",
+            provider_id="google_gemini",
+        )
+
+    assert asyncio.run(is_still_enabled()) is False
+
+
+def test_non_opted_in_group_member_cannot_clear_shared_transcript(tmp_path) -> None:
+    group_id = -300
+    participant_id = 201
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=501,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=502,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=503,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot keep this synthetic context",
+            message_id=504,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=202,
+            chat_id=group_id,
+            text="/yue-stop",
+            message_id=505,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, _provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "No opt-in record exists" in events[4].replies[0]
+    assert asyncio.run(database.message_count()) == 2
+    assert (
+        asyncio.run(database.recent_messages(conversation_key=f"group:telegram:{group_id}"))[0][
+            "content"
+        ]
+        == "@YueTestBot keep this synthetic context"
+    )
+
+
+def test_group_admin_revocation_clears_context_and_replies(tmp_path) -> None:
+    group_id = -300
+    participant_id = 201
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=601,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=602,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=603,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot a synthetic test message",
+            message_id=604,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-revoke",
+            message_id=605,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, _provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "authorization was revoked" in events[4].replies[0]
+    assert asyncio.run(database.message_count()) == 0
+
+    async def group_is_disabled():
+        from app.telegram.group_access import TelegramGroupRepository
+
+        return not await TelegramGroupRepository(database).is_group_authorized(
+            owner_id=200, group_id=group_id, chat_type="supergroup"
+        )
+
+    assert asyncio.run(group_is_disabled())
+
+
+def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, monkeypatch) -> None:
+    from app.telegram.privacy import TelegramPrivacyService
+
+    group_id = -300
+    first_participant = 201
+    second_participant = 202
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=701,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=first_participant,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=702,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=first_participant,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=703,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=second_participant,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=704,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=second_participant,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=705,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=first_participant,
+            chat_id=group_id,
+            text="@YueTestBot first message",
+            message_id=706,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=first_participant,
+            chat_id=group_id,
+            text="/yue-stop",
+            message_id=707,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=second_participant,
+            chat_id=group_id,
+            text="@YueTestBot must pause",
+            message_id=708,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    original_erase = TelegramPrivacyService.erase_telegram_scope
+    erase_calls = 0
+
+    async def fail_withdrawal_erase_once(self, conversation_key):
+        nonlocal erase_calls
+        erase_calls += 1
+        if erase_calls == 2:
+            raise RuntimeError("synthetic SQLite cleanup interruption")
+        return await original_erase(self, conversation_key)
+
+    monkeypatch.setattr(TelegramPrivacyService, "erase_telegram_scope", fail_withdrawal_erase_once)
+    client, provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert len(provider.calls) == 1
+    assert "paused" in events[7].replies[0].casefold()
+    assert asyncio.run(database.message_count()) == 2
+
+    async def pending_cleanup():
+        from app.telegram.group_access import TelegramGroupRepository
+
+        return await TelegramGroupRepository(database).has_pending_cleanup(
+            owner_id=200, group_id=group_id
+        )
+
+    assert asyncio.run(pending_cleanup()) is True

@@ -4,9 +4,20 @@ Yue is an experimental personal project, not a security-audited product. Do not 
 
 ## Current processing scope
 
-The Telegram listener is restricted to new private text messages from one paired owner. Group chats, channels, guest DMs, images, stickers, voice, video, history backfill, and proactive messaging are not processed by the current Telegram runtime.
+The owner-private Telegram path remains restricted to new private text messages from one paired owner. Optional guest-DM and group handlers are registered only for IDs explicitly configured by the owner in `TELEGRAM_ALLOWED_DM_USER_IDS` and `TELEGRAM_ALLOWED_GROUP_IDS`. Empty allowlists keep these scopes dormant. This is not a public or unrestricted multi-user bot.
 
-Telegram local-storage consent and external-AI consent are independent. `/consent` permits local storage under the displayed notice; it does not authorise external model processing. `/ai-consent` is a separate grant for the configured provider. `/ai-stop` revokes external-AI consent; `/stop` revokes both grants and deletes the chat's local conversation scope. Revocation cannot recall content already transmitted to a provider.
+Selected guest DMs require the owner allowlist plus separate participant `/consent` and `/ai-consent` grants. Selected groups require the owner group allowlist, an in-group administrator `/yue-approve`, and one group-specific affirmative `/yue-enable` from each participant whose directed messages may be processed. The group description must disclose Yue's AI presence and the data-processing boundary. A member's stay in the group is not treated as individual opt-in.
+
+In a group, Yue only responds to a text message from a participant with an active group-specific opt-in when the message directly mentions Yue or replies to one of Yue's messages. Both triggers are supported. Messages from non-opted-in participants and ordinary group conversation are not stored in the transcript or sent to the provider. Media, images, stickers, voice, video, channel messages, history backfill, catch-up, full-roster collection, and proactive messages remain out of scope. The implementation does not scrape or persist a complete group membership list.
+
+A single `/yue-enable` action after reading `/yue-privacy` covers that participant's directed text in that one group for encrypted local storage and the currently disclosed Google Gemini Paid API inference, subject to the current provider-policy gate. It is not transferable to another group or a guest DM. `/yue-stop` revokes that participant's grant and conservatively deletes the entire group transcript and linked group-derived memories because responses may contain mixed opted-in context. Only a participant with a recorded opt-in can trigger this deletion. `/yue-revoke` is available to a verified group administrator and disables all group participant grants. Content already transmitted to Google cannot be recalled.
+
+Guest DMs have independent allowlisting and retain the private-chat `/consent`, `/ai-consent`, `/ai-stop`, and `/stop` controls. Group and guest external processing currently accepts only the disclosed external Google Gemini Paid API; another provider or a local provider is blocked rather than silently substituted. The owner must explicitly add `third_party` to `OUTBOUND_ALLOWED_CLASSIFICATIONS` only after reviewing current provider terms and audience eligibility.
+
+The external group/guest persona is built from a generic application profile. The owner's private `personality.md`, owner-only identity framing, private transcript and saved memories are not added to guest or group model prompts. Group transcript speaker labels are pseudonyms; raw Telegram user IDs are used locally for provenance and consent checks, not included as speaker labels in the provider transcript.
+The Gemini API Additional Terms effective March 23, 2026 require the API developer to be at least 18 and prohibit API clients directed toward or likely to be accessed by under-18s; they also limit API use to professional or business purposes rather than consumer use. Do not enable third-party egress for group or guest audiences if those eligibility conditions cannot be verified. The application does not collect or verify participant ages. Its audience-eligibility setting is an operator attestation, not age verification.
+
+Telegram local-storage consent and external-AI consent in the owner-private and guest-DM flows remain independent. `/consent` permits local storage under the displayed notice; it does not authorise external model processing. `/ai-consent` is a separate grant for that private chat and provider. `/ai-stop` revokes external-AI consent; `/stop` revokes both grants and deletes that DM's local conversation scope. Revocation cannot recall content already transmitted to a provider.
 
 When external inference is enabled and all checks pass, a request may contain the latest user message, a bounded recent transcript, relevant non-sensitive memories, and persona/system instructions. The SQLite database file is not uploaded as a database. Local terminal image analysis is a separate opt-in path and may transmit explicitly selected image bytes to an image-capable provider when the egress policy allows it; Telegram image handling remains disabled.
 
@@ -14,7 +25,7 @@ When external inference is enabled and all checks pass, a request may contain th
 
 Message and memory text is encrypted with Fernet before it is written to SQLite. The encryption key is stored through the operating-system credential store on supported desktop systems. The Linux service template uses a systemd-provided encrypted credential for the headless credential-store key.
 
-Not all database metadata is encrypted. Identifiers, conversation/session references, message roles, memory categories, sensitivity labels, and timestamps may remain readable. SQLite backups may also expose metadata even when content fields are encrypted. Protect the host account, disk, database, backups, migration artifacts, and any logs.
+Not all database metadata is encrypted. Identifiers, conversation/session references, Telegram owner/group/user/message IDs, consent metadata, message roles, memory categories, sensitivity labels, and timestamps may remain readable. SQLite backups may also expose metadata even when content fields are encrypted. Protect the host account, disk, database, backups, migration artifacts, and any logs.
 
 ## External provider boundary
 
@@ -46,3 +57,12 @@ There is no claim of a complete automatic retention/deletion policy. Operators a
 ## Reporting a vulnerability
 
 Do not publish credentials, session files, private conversation content, or an unpatched exploit in a public issue. Use GitHub's private vulnerability reporting feature when enabled for the repository; otherwise contact the maintainer privately before disclosing details publicly.
+
+
+## v1.7 group-data migration
+
+The first v1.7 database initialization deletes legacy group membership snapshots, previous group
+consent rows, `group:telegram:*` transcripts and memories linked to those legacy group scopes.
+Those records were created under an earlier prototype and are not carried into the new individual
+opt-in model. Owner-private and guest-DM history are preserved. The one-time migration is recorded
+in `schema_migrations` and does not repeat on later starts.

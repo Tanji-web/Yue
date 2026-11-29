@@ -7,7 +7,7 @@ from app.config import Settings
 from app.core.context_builder import build_memory_notes, build_transcript
 from app.core.identity import direct_identity_response
 from app.core.persona import ConversationAudience, load_personality
-from app.database.connection import Database
+from app.database.connection import Database, TelegramMessageOrigin
 from app.inference.base import InferenceProvider, ProviderRequestError
 from app.inference.privacy import (
     classify_message_data,
@@ -85,7 +85,8 @@ class ConversationService:
         conversation_key: str = "unknown:local",
         audience: ConversationAudience | str = ConversationAudience.UNKNOWN,
         third_party_context_consent: bool = False,
-    ) -> str:
+        telegram_message_origin: TelegramMessageOrigin | None = None,
+    ) -> str | None:
         try:
             selected_audience = ConversationAudience(audience)
         except ValueError as exc:
@@ -107,11 +108,20 @@ class ConversationService:
         if not cleaned:
             raise ValueError("Message cannot be empty")
         async with self._turn_lock:
-            await self.database.save_message(
-                conversation_key=conversation_key,
-                role="user",
-                content=cleaned,
-            )
+            if telegram_message_origin is None:
+                await self.database.save_message(
+                    conversation_key=conversation_key,
+                    role="user",
+                    content=cleaned,
+                )
+            else:
+                saved_id = await self.database.save_telegram_message(
+                    conversation_key=conversation_key,
+                    content=cleaned,
+                    origin=telegram_message_origin,
+                )
+                if saved_id is None:
+                    return None
             # Direct identity and internal-detail questions use deterministic
             # disclosure rules. They do not cross the inference-provider boundary.
             identity_reply = direct_identity_response(cleaned, audience=selected_audience)
@@ -126,11 +136,20 @@ class ConversationService:
             history = await self.database.recent_messages(
                 conversation_key=conversation_key,
                 limit=self.settings.context_message_limit,
+                include_telegram_user_ids=selected_audience is ConversationAudience.GROUP,
             )
             transcript = build_transcript(
                 history,
                 char_budget=self.settings.context_char_budget,
                 owner_private=selected_audience is ConversationAudience.OWNER_PRIVATE,
+                # The owner ID comes from the application's trusted Telegram provenance,
+                # never from a display name or participant-supplied message text.
+                group_owner_user_id=(
+                    telegram_message_origin.owner_id
+                    if selected_audience is ConversationAudience.GROUP
+                    and telegram_message_origin is not None
+                    else None
+                ),
             )
             # Owner memories (including saved visual memories) are private.
             # Guest, group and unknown contexts never retrieve them.

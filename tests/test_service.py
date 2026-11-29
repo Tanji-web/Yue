@@ -207,7 +207,7 @@ async def test_visual_memory_is_retrieved_for_short_referential_follow_up(servic
     assert "image 5" in reply
 
 
-async def test_guest_dm_uses_plain_style_and_never_receives_owner_memories(service) -> None:
+async def test_guest_dm_uses_shared_personality_and_never_receives_owner_memories(service) -> None:
     app, db = service
     await db.add_memory(
         category="visual",
@@ -230,9 +230,15 @@ async def test_guest_dm_uses_plain_style_and_never_receives_owner_memories(servi
         ):
             assert data_classification.value == "third_party"
             assert third_party_context_consent
-            assert "Guest and group communication style" in system_instruction
-            assert "Do not include theatrical narration" in system_instruction
-            assert "Owner-private theatrical style" not in system_instruction
+            assert "Yue — shared core personality and character profile" in system_instruction
+            assert "strong-willed" in system_instruction
+            assert "occasionally sarcastic" in system_instruction
+            assert (
+                "Brief first-person stage directions and expressive reactions are optional"
+                in system_instruction
+            )
+            assert "Owner-private daughter-role style" not in system_instruction
+            assert "Tanjiro" not in system_instruction
             assert "Private owner memory" not in system_instruction
             return "I can help with that."
 
@@ -249,7 +255,7 @@ async def test_guest_dm_uses_plain_style_and_never_receives_owner_memories(servi
     assert reply == "I can help with that."
 
 
-async def test_group_uses_plain_style_and_never_receives_owner_memories(service) -> None:
+async def test_group_uses_shared_personality_and_never_receives_owner_memories(service) -> None:
     app, db = service
     await db.add_memory(
         category="preference",
@@ -271,8 +277,15 @@ async def test_group_uses_plain_style_and_never_receives_owner_memories(service)
         ):
             assert data_classification.value == "third_party"
             assert third_party_context_consent
-            assert "Guest and group communication style" in system_instruction
-            assert "Do not include theatrical narration" in system_instruction
+            assert "Yue — shared core personality and character profile" in system_instruction
+            assert "strong-willed" in system_instruction
+            assert "occasionally sarcastic" in system_instruction
+            assert (
+                "Brief first-person stage directions and expressive reactions are optional"
+                in system_instruction
+            )
+            assert "Owner-private daughter-role style" not in system_instruction
+            assert "Tanjiro" not in system_instruction
             assert "private theatrical narration" not in system_instruction
             return "That's an interesting question."
 

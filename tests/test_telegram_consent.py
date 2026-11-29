@@ -370,15 +370,21 @@ async def test_v1_database_is_migrated_additively_without_losing_messages(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_sources'"
         )
         memory_sources_table_exists = await cursor.fetchone() is not None
-    assert versions == [1, 4]
+    assert versions == [1, 5]
     assert consent_table_exists
     assert memory_sources_table_exists
     async with database.connection() as db:
-        cursor = await db.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name = 'telegram_provider_consents'"
-        )
-        assert await cursor.fetchone() is not None
+        for table_name in (
+            "telegram_provider_consents",
+            "telegram_group_authorizations",
+            "telegram_group_participants",
+            "telegram_message_origins",
+        ):
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            )
+            assert await cursor.fetchone() is not None
 
 
 async def test_stale_group_membership_snapshot_blocks_processing(

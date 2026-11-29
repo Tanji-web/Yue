@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,17 @@ from app.security.vault import TextVault
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class TelegramMessageOrigin:
+    """Authenticated Telegram identifiers attached to one stored user message."""
+
+    owner_id: int
+    chat_id: int
+    chat_type: str
+    telegram_user_id: int
+    telegram_message_id: int
 
 
 _TERM_ALIASES = {
@@ -184,11 +196,51 @@ class Database:
                 "VALUES (1, 1, ?, ?)",
                 (now, now),
             )
-            await db.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (SCHEMA_VERSION, now),
-            )
             await db.commit()
+            cursor = await db.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ? LIMIT 1",
+                (SCHEMA_VERSION,),
+            )
+            migration_applied = await cursor.fetchone() is not None
+            if not migration_applied:
+                # v1.7 replaces the old full-roster prototype with compact, individual
+                # opt-ins. Do not carry old group transcripts or derived memories into
+                # the new consent regime. Preserve owner-private and guest-DM history.
+                await db.execute("BEGIN IMMEDIATE")
+                await db.execute(
+                    "DELETE FROM memories WHERE id IN ("
+                    "SELECT DISTINCT memory_id FROM memory_sources "
+                    "WHERE conversation_key LIKE 'group:telegram:%')"
+                )
+                await db.execute(
+                    "DELETE FROM messages WHERE conversation_key LIKE 'group:telegram:%'"
+                )
+                await db.execute(
+                    "DELETE FROM memory_sources WHERE conversation_key LIKE 'group:telegram:%'"
+                )
+                await db.execute(
+                    "DELETE FROM telegram_consents WHERE chat_type IN ('group', 'supergroup')"
+                )
+                await db.execute("DELETE FROM telegram_chat_members")
+                await db.commit()
+                # Truncate the WAL after the one-time group-data purge so deleted
+                # legacy transcript pages are not left in the active WAL file. Do not
+                # mark the migration complete until SQLite confirms the checkpoint;
+                # a later startup will safely repeat the idempotent purge if it is busy.
+                checkpoint = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                checkpoint_row = await checkpoint.fetchone()
+                if checkpoint_row is None or int(checkpoint_row[0]) != 0:
+                    raise RuntimeError(
+                        "Yue's one-time group-data cleanup is pending because SQLite could not "
+                        "confirm the WAL checkpoint. Restart Yue after other database users close."
+                    )
+                await db.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (SCHEMA_VERSION, now),
+                )
+                await db.commit()
+            else:
+                await db.commit()
 
     async def active_session_id(self) -> int:
         async with self.connection() as db:
@@ -225,21 +277,130 @@ class Database:
             await db.commit()
             return int(cursor.lastrowid)
 
+    async def save_telegram_message(
+        self,
+        *,
+        conversation_key: str,
+        content: str,
+        origin: TelegramMessageOrigin,
+    ) -> int | None:
+        """Atomically store an encrypted Telegram message and its unique provenance.
+
+        Returns ``None`` for a duplicate Telegram message tuple. The tuple includes the
+        Yue owner, chat, and Telegram message ID; the authenticated sender ID is retained
+        alongside it so participant-scoped audits and cleanup remain possible.
+        """
+        content = content.strip()
+        if not content or len(content) > 30_000:
+            raise ValueError("Message content must be 1–30,000 characters")
+        identifiers = (
+            origin.owner_id,
+            origin.telegram_user_id,
+            origin.telegram_message_id,
+        )
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in identifiers
+        ):
+            raise ValueError("Telegram owner, user and message IDs must be positive integers")
+        if (
+            isinstance(origin.chat_id, bool)
+            or not isinstance(origin.chat_id, int)
+            or origin.chat_id == 0
+        ):
+            raise ValueError("Telegram chat ID must be a non-zero integer")
+        if origin.chat_type not in {"private", "group", "supergroup"}:
+            raise ValueError("Unsupported Telegram chat type")
+        if origin.chat_type == "private" and origin.chat_id != origin.telegram_user_id:
+            raise ValueError("Private Telegram origin must match the sender's chat ID")
+        if origin.chat_type in {"group", "supergroup"} and origin.chat_id >= 0:
+            raise ValueError("Group Telegram origin must use a negative chat ID")
+        if origin.chat_type == "private":
+            expected_scope = (
+                "owner:telegram"
+                if origin.telegram_user_id == origin.owner_id
+                else f"guest:telegram:{origin.telegram_user_id}"
+            )
+        else:
+            expected_scope = f"group:telegram:{origin.chat_id}"
+        if conversation_key != expected_scope:
+            raise ValueError(
+                "Telegram conversation key does not match its owner, chat and sender provenance"
+            )
+
+        encrypted = self.vault.encrypt(content)
+        async with self.connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT message_id FROM telegram_message_origins WHERE owner_id = ? "
+                "AND chat_id = ? AND telegram_message_id = ? LIMIT 1",
+                (origin.owner_id, origin.chat_id, origin.telegram_message_id),
+            )
+            if await cursor.fetchone() is not None:
+                await db.rollback()
+                return None
+            cursor = await db.execute("SELECT active_session_id FROM app_state WHERE id = 1")
+            state = await cursor.fetchone()
+            session_id = int(state[0]) if state else 1
+            cursor = await db.execute(
+                "INSERT INTO messages(conversation_key, session_id, role, content_enc, created_at) "
+                "VALUES (?, ?, 'user', ?, ?)",
+                (conversation_key, session_id, encrypted, utc_now()),
+            )
+            message_id = int(cursor.lastrowid)
+            await db.execute(
+                "INSERT INTO telegram_message_origins(message_id, owner_id, chat_id, chat_type, "
+                "telegram_user_id, telegram_message_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    origin.owner_id,
+                    origin.chat_id,
+                    origin.chat_type,
+                    origin.telegram_user_id,
+                    origin.telegram_message_id,
+                    utc_now(),
+                ),
+            )
+            await db.commit()
+            return message_id
+
     async def recent_messages(
-        self, *, conversation_key: str, limit: int = 16
-    ) -> list[dict[str, str]]:
+        self,
+        *,
+        conversation_key: str,
+        limit: int = 16,
+        include_telegram_user_ids: bool = False,
+    ) -> list[dict[str, Any]]:
         session_id = await self.active_session_id()
         async with self.connection() as db:
-            cursor = await db.execute(
-                "SELECT role, content_enc FROM messages "
-                "WHERE conversation_key = ? AND session_id = ? ORDER BY id DESC LIMIT ?",
-                (conversation_key, session_id, limit),
-            )
+            if include_telegram_user_ids:
+                cursor = await db.execute(
+                    "SELECT messages.role, messages.content_enc, "
+                    "telegram_message_origins.telegram_user_id "
+                    "FROM messages LEFT JOIN telegram_message_origins "
+                    "ON telegram_message_origins.message_id = messages.id "
+                    "WHERE messages.conversation_key = ? AND messages.session_id = ? "
+                    "ORDER BY messages.id DESC LIMIT ?",
+                    (conversation_key, session_id, limit),
+                )
+            else:
+                cursor = await db.execute(
+                    "SELECT role, content_enc FROM messages "
+                    "WHERE conversation_key = ? AND session_id = ? ORDER BY id DESC LIMIT ?",
+                    (conversation_key, session_id, limit),
+                )
             rows = await cursor.fetchall()
-        return [
-            {"role": row["role"], "content": self.vault.decrypt(row["content_enc"])}
-            for row in reversed(rows)
-        ]
+        history: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            item: dict[str, Any] = {
+                "role": row["role"],
+                "content": self.vault.decrypt(row["content_enc"]),
+            }
+            if include_telegram_user_ids and row["telegram_user_id"] is not None:
+                item["telegram_user_id"] = int(row["telegram_user_id"])
+            history.append(item)
+        return history
 
     async def add_memory(
         self,
@@ -468,13 +629,17 @@ class Database:
             memory_cursor = await db.execute("SELECT COUNT(*) FROM memories")
             consent_cursor = await db.execute("SELECT COUNT(*) FROM telegram_consents")
             member_cursor = await db.execute("SELECT COUNT(*) FROM telegram_chat_members")
+            group_participant_cursor = await db.execute(
+                "SELECT COUNT(*) FROM telegram_group_participants"
+            )
             message_row = await message_cursor.fetchone()
             memory_row = await memory_cursor.fetchone()
             consent_row = await consent_cursor.fetchone()
             member_row = await member_cursor.fetchone()
+            group_participant_row = await group_participant_cursor.fetchone()
             message_count = int(message_row[0])
             memory_count = int(memory_row[0])
-            consent_count = int(consent_row[0])
+            consent_count = int(consent_row[0]) + int(group_participant_row[0])
             member_count = int(member_row[0])
 
             await db.execute("BEGIN IMMEDIATE")
@@ -485,6 +650,9 @@ class Database:
             await db.execute("DELETE FROM telegram_provider_consents")
             await db.execute("DELETE FROM telegram_consents")
             await db.execute("DELETE FROM telegram_chat_members")
+            await db.execute("DELETE FROM telegram_group_participants")
+            await db.execute("DELETE FROM telegram_group_authorizations")
+            await db.execute("DELETE FROM telegram_message_origins")
             await db.execute(
                 "UPDATE app_state SET active_session_id = active_session_id + 1, "
                 "updated_at = ? WHERE id = 1",

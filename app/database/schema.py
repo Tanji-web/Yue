@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -113,4 +113,59 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_provider_consents_one_active_scop
     WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS idx_telegram_provider_consents_scope_status
     ON telegram_provider_consents(chat_id, chat_type, provider_id, status);
+
+-- Version 5: owner-scoped group authorization and compact, individual group opt-in.
+-- Unlike the earlier roster-snapshot prototype, only opted-in users' directed messages
+-- are retained. No full membership roster is collected or required.
+CREATE TABLE IF NOT EXISTS telegram_group_authorizations (
+    owner_id INTEGER NOT NULL CHECK (owner_id > 0),
+    group_id INTEGER NOT NULL CHECK (group_id < 0),
+    chat_type TEXT NOT NULL CHECK (chat_type IN ('group', 'supergroup')),
+    approved_by_user_id INTEGER NOT NULL CHECK (approved_by_user_id > 0),
+    notice_version TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    revoked_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    PRIMARY KEY (owner_id, group_id),
+    CHECK ((status = 'active' AND revoked_at IS NULL) OR
+           (status = 'revoked' AND revoked_at IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS telegram_group_participants (
+    owner_id INTEGER NOT NULL CHECK (owner_id > 0),
+    group_id INTEGER NOT NULL CHECK (group_id < 0),
+    telegram_user_id INTEGER NOT NULL CHECK (telegram_user_id > 0),
+    chat_type TEXT NOT NULL CHECK (chat_type IN ('group', 'supergroup')),
+    policy_version TEXT NOT NULL,
+    notice_version TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    last_reconfirmed_at TEXT NOT NULL,
+    revoked_at TEXT,
+    cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_pending IN (0, 1)),
+    source_message_id INTEGER CHECK (source_message_id IS NULL OR source_message_id > 0),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    PRIMARY KEY (owner_id, group_id, telegram_user_id),
+    FOREIGN KEY (owner_id, group_id)
+        REFERENCES telegram_group_authorizations(owner_id, group_id) ON DELETE CASCADE,
+    CHECK ((status = 'active' AND revoked_at IS NULL) OR
+           (status = 'revoked' AND revoked_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_telegram_group_participants_active
+    ON telegram_group_participants(owner_id, group_id, status, telegram_user_id);
+
+-- Provenance links each stored Telegram user message to its owner/chat/user/message tuple.
+-- The Telegram message ID makes ingestion idempotent across duplicate update delivery.
+CREATE TABLE IF NOT EXISTS telegram_message_origins (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    owner_id INTEGER NOT NULL CHECK (owner_id > 0),
+    chat_id INTEGER NOT NULL CHECK (chat_id <> 0),
+    chat_type TEXT NOT NULL CHECK (chat_type IN ('private', 'group', 'supergroup')),
+    telegram_user_id INTEGER NOT NULL CHECK (telegram_user_id > 0),
+    telegram_message_id INTEGER NOT NULL CHECK (telegram_message_id > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE (owner_id, chat_id, telegram_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_telegram_message_origins_user_scope
+    ON telegram_message_origins(owner_id, chat_id, telegram_user_id, message_id);
 """

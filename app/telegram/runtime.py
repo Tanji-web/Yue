@@ -8,10 +8,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.config import Settings
+from app.config import Settings, parse_id_list
 from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
-from app.database.connection import Database
+from app.database.connection import Database, TelegramMessageOrigin
 from app.inference.base import InferenceProvider
 from app.inference.privacy import (
     DataClassification,
@@ -32,6 +32,9 @@ from app.telegram.credentials import (
     TelegramCredentials,
     load_telegram_credentials,
 )
+from app.telegram.group_access import TelegramGroupRepository
+from app.telegram.group_runtime import TelegramGroupHandler
+from app.telegram.guest_runtime import TelegramGuestDMHandler
 from app.telegram.mtproto import (
     _prompt_2fa_password,
     _prompt_login_code,
@@ -53,8 +56,9 @@ PAIRING_TIMEOUT_SECONDS = 300
 MAX_PRIVATE_TEXT_CHARS = 5_000
 
 PRIVACY_NOTICE = (
-    "Yue's Telegram pilot processes only the paired owner's private text chat; all other "
-    "private chats and groups are ignored. If you send /consent after reading this notice, "
+    "This notice and its permissions apply only to the paired owner's private text chat. "
+    "Selected guest DMs and owner-allowlisted groups, if enabled separately, have independent "
+    "notices, authorization and opt-in records. If you send /consent after reading this notice, "
     "Yue may store your messages and replies in encrypted local SQLite for continuity. "
     "This permission covers local storage only; it does NOT authorize sending your content "
     "to an external AI provider. External AI processing requires a separate disclosure and "
@@ -76,7 +80,9 @@ AI_PRIVACY_NOTICE = (
     "be stored in countries where Google or its agents operate. This is NOT Zero Data "
     "Retention. Yue's sensitive-content filter remains active, but do not send passwords, "
     "login codes, API keys, financial credentials, medical records or other highly sensitive "
-    "information. Images, media, voice, guest DMs and groups remain disabled. "
+    "information. This grant applies only to the paired owner's private text chat. Selected "
+    "guest DMs and owner-allowlisted groups require their own allowlist and independent "
+    "scope-specific opt-in. Images, media and voice remain disabled. "
     "Once a message or context has been sent to Google, /ai-stop or /stop cannot recall it "
     "or erase provider-side logs. Revocation stops future requests; it does not undo "
     "previous disclosure. Read this notice, then send /ai-consent again to authorize "
@@ -91,16 +97,17 @@ HELP_TEXT = (
     "/ai-privacy (review the separate Google Gemini disclosure), /ai-consent (grant "
     "separate external AI permission after reading the notice), /ai-stop (revoke external "
     "AI permission but retain local chat data), /stop (revoke both permissions and delete "
-    "this chat's local conversation data), /help, /about and /status. Groups, other DMs, "
-    "images, media, voice, history backfill and proactive messages are disabled."
+    "this chat's local conversation data), /help, /about and /status. Selected guest DMs and "
+    "owner-allowlisted groups use separate authorization and consent flows. Images, media, "
+    "voice, history backfill and proactive messages remain disabled."
 )
 
 ABOUT_TEXT = (
     "Yue is an AI-powered Telegram helper designed to answer questions and help with "
-    "everyday tasks. This pilot is restricted to one paired owner's private text chat. "
-    "Messages are stored in encrypted local SQLite only after local-storage consent. "
-    "External AI processing requires separate, explicit consent. Groups, guest DMs, "
-    "images, media, voice, history backfill and proactive messaging are disabled."
+    "everyday tasks. The paired owner's private chat has its own local-storage and external-AI "
+    "consent gates. Only owner-allowlisted guest DMs and groups can be enabled, and each scope "
+    "uses its own explicit consent. Images, media, voice, history backfill and proactive "
+    "messaging are disabled."
 )
 
 
@@ -124,7 +131,8 @@ def _provider_consent_status(
         f"External AI consent: {'active' if provider_active else 'not active'}\n"
         f"Paid-tier personal-data policy: {'available' if provider_allowed else 'blocked'}\n"
         "Storage: encrypted local SQLite\n"
-        "Guests, groups, images, media, voice and proactive messages: disabled\n"
+        "Guest DMs and groups: separate owner allowlists and scope-specific opt-ins\n"
+        "Images, media, voice and proactive messages: disabled\n"
         "Automatic provider fallback: disabled\n"
         f"Provider policy: {reason}"
     )
@@ -318,10 +326,12 @@ async def run_private_owner_listener(
     database: Database | None = None,
     inference: InferenceProvider | None = None,
 ) -> None:
-    """Run the paired owner's private text listener with separately gated Gemini inference.
+    """Run the paired owner's private text listener and optional selected Telegram scopes.
 
-    Local-storage consent and external-AI consent are separate, independently revocable
-    grants. The selected Gemini provider is never replaced with Mock or another provider.
+    The owner's private chat retains separate local-storage and external-AI grants. Guest
+    DMs have their own consent flow; owner-allowlisted groups use administrator approval and
+    one compact, individual group opt-in. No full group roster is collected. The selected
+    Gemini provider is never replaced with Mock or another provider.
     """
     if not settings.telegram_ai_policy_cleared:
         raise RuntimeError(
@@ -369,6 +379,7 @@ async def run_private_owner_listener(
         service = ConversationService(settings=settings, database=database, inference=provider)
         local_consents = TelegramConsentRepository(database)
         provider_consents = TelegramProviderConsentRepository(database)
+        group_repository = TelegramGroupRepository(database)
         privacy = TelegramPrivacyService(
             database=database,
             consents=local_consents,
@@ -530,8 +541,10 @@ async def run_private_owner_listener(
                         "Separate external AI consent recorded for Google Gemini Paid Services "
                         "in this owner-only private chat. Your messages, bounded chat history, "
                         "relevant saved memories and Yue's persona may now be sent for text "
-                        "generation, subject to Yue's privacy gate. Sensitive content, images, "
-                        "guests and groups remain blocked. Send /ai-stop to revoke external AI "
+                        "generation, subject to Yue's privacy gate. This grant is only for your "
+                        "owner-private chat; selected guest DMs and groups require independent "
+                        "authorization and consent. Sensitive content, images and media remain "
+                        "blocked. Send /ai-stop to revoke external AI "
                         "consent, or /stop to revoke both permissions and delete local chat data."
                     )
                     return
@@ -658,8 +671,16 @@ async def run_private_owner_listener(
                     text,
                     conversation_key="owner:telegram",
                     audience=ConversationAudience.OWNER_PRIVATE,
+                    telegram_message_origin=TelegramMessageOrigin(
+                        owner_id=owner_id,
+                        chat_id=owner_id,
+                        chat_type="private",
+                        telegram_user_id=owner_id,
+                        telegram_message_id=message_id,
+                    ),
                 )
-                await event.reply(reply)
+                if reply is not None:
+                    await event.reply(reply)
             except Exception as exc:
                 # Do not log message contents, event objects, credentials or provider payloads.
                 logger.error("Yue Telegram private-message handler failed (%s)", type(exc).__name__)
@@ -675,18 +696,69 @@ async def run_private_owner_listener(
                         type(reply_exc).__name__,
                     )
 
-        handler = on_new_message
         # Telethon message dates have second precision. Floor the fence and
         # register only after startup; this avoids dropping valid same-second messages.
         started_at = datetime.now(UTC).replace(microsecond=0)
+        registered_handlers: list[Any] = []
+        handler = on_new_message
         client.add_event_handler(
             handler,
             events_module.NewMessage(chats=owner_id, incoming=True),
         )
+        registered_handlers.append(handler)
+
+        allowed_dm_user_ids = parse_id_list(settings.telegram_allowed_dm_user_ids)
+        allowed_dm_user_ids.discard(owner_id)
+        if allowed_dm_user_ids:
+            guest_handler = TelegramGuestDMHandler(
+                settings=settings,
+                owner_id=owner_id,
+                allowed_user_ids=allowed_dm_user_ids,
+                provider=provider,
+                database=database,
+                service=service,
+                local_consents=local_consents,
+                provider_consents=provider_consents,
+                privacy=privacy,
+                started_at=started_at,
+            )
+            client.add_event_handler(
+                guest_handler,
+                events_module.NewMessage(chats=sorted(allowed_dm_user_ids), incoming=True),
+            )
+            registered_handlers.append(guest_handler)
+
+        allowed_group_ids = parse_id_list(
+            settings.telegram_allowed_group_ids,
+            allow_negative=True,
+        )
+        if any(group_id >= 0 for group_id in allowed_group_ids):
+            raise ValueError("TELEGRAM_ALLOWED_GROUP_IDS must contain negative group IDs only")
+        if allowed_group_ids:
+            group_handler = TelegramGroupHandler(
+                settings=settings,
+                owner_id=owner_id,
+                yue_user_id=int(me.id),
+                yue_username=getattr(me, "username", None),
+                allowed_group_ids=allowed_group_ids,
+                client=client,
+                provider=provider,
+                database=database,
+                service=service,
+                groups=group_repository,
+                privacy=privacy,
+                started_at=started_at,
+            )
+            client.add_event_handler(
+                group_handler,
+                events_module.NewMessage(chats=sorted(allowed_group_ids), incoming=True),
+            )
+            registered_handlers.append(group_handler)
+
         await client.run_until_disconnected()
     finally:
-        if handler is not None:
-            client.remove_event_handler(handler)
+        for registered_handler in locals().get("registered_handlers", []):
+            client.remove_event_handler(registered_handler)
         close_provider = getattr(provider, "close", None) if provider is not None else None
         try:
             if callable(close_provider):

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 
-from app.config import Settings
+from app.config import Settings, parse_id_list
 from app.core.pacing import response_delay_seconds
 from app.core.persona import ConversationAudience
 from app.core.schedule import QuietHours, proactive_message_allowed
@@ -630,11 +630,27 @@ def _telegram_status() -> None:
         "Telegram single-user permission flag: "
         f"{'enabled' if settings.telegram_ai_policy_cleared else 'disabled'}"
     )
+    allowed_dm_ids = parse_id_list(settings.telegram_allowed_dm_user_ids)
+    allowed_dm_ids.discard(int(paired_owner) if str(paired_owner or "").isdigit() else -1)
+    allowed_group_ids = {
+        group_id
+        for group_id in parse_id_list(settings.telegram_allowed_group_ids, allow_negative=True)
+        if group_id < 0
+    }
     print(
-        "Available private-chat runtime: owner-only text, selected Gemini provider, "
-        "separate local-storage and external-AI consent"
+        "Owner private chat: selected Gemini text with "
+        "separate local-storage and external-AI consent."
     )
-    print("Groups, guest DMs, media, history backfill, voice and proactive messages are disabled.")
+    print(
+        "Selected guest DMs: "
+        f"{len(allowed_dm_ids)} allowlisted ID(s); individual local and AI consent required."
+    )
+    print(
+        "Selected groups: "
+        f"{len(allowed_group_ids)} allowlisted ID(s); administrator approval and "
+        "individual /yue-enable required."
+    )
+    print("Channels, media, history backfill, voice and proactive messages remain disabled.")
 
 
 def _telegram_configure() -> None:
@@ -682,17 +698,21 @@ async def _telegram_pair_owner() -> None:
         pairing_code=pairing_code,
     )
     print("Owner account paired successfully in Yue's secure credential store.")
-    print("This pairing grants only the single-owner private-chat pilot; no groups or guest DMs.")
+    print(
+        "Pairing establishes the owner identity. Selected guest DMs or groups require "
+        "separate local allowlists and consent gates."
+    )
 
 
 async def _telegram_listen_private() -> None:
     settings = Settings()
     store = default_credential_store()
-    print("Yue single-owner Telegram live-text pilot")
-    print("Only the paired owner's incoming private text messages are eligible.")
-    print("The configured Gemini provider is used only after separate external-AI consent.")
-    print("Local-storage consent and external-AI consent are independent. No provider fallback.")
-    print("Groups, other DMs, media, voice, old history and proactive messages are disabled.")
+    print("Yue owner-first Telegram live-text pilot")
+    print("The owner-private chat uses separate local-storage and external-AI consent.")
+    print(
+        "Selected guest DMs and owner-allowlisted groups require independent scope-specific gates."
+    )
+    print("No provider fallback. Media, voice, old history and proactive messages are disabled.")
     print(
         "Commands: /start, /privacy, /consent, /ai-privacy, /ai-consent, /ai-stop, "
         "/stop, /help, /about and /status."

@@ -10,7 +10,7 @@ from google import genai
 from app.config import Settings
 from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
-from app.database.connection import Database
+from app.database.connection import Database, TelegramMessageOrigin
 from app.inference.gemini import GeminiAdapter
 from app.inference.privacy import DataClassification
 from tests.helpers import TEST_PERSONALITY_PATH, FakeVault
@@ -140,11 +140,11 @@ async def test_synthetic_guest_turn_flows_through_service_and_gemini_adapter(
 
     request = models.requests[0]
     assert request["model"] == "gemini-3.1-flash-lite"
-    assert request["contents"] == f"Shaurya: {_SYNTHETIC_PROMPT}"
+    assert request["contents"] == f"User: {_SYNTHETIC_PROMPT}"
 
     config = request["config"]
     assert config.system_instruction
-    assert "Guest and group communication style" in config.system_instruction
+    assert "Selected guest-DM communication rules" in config.system_instruction
     assert "Owner-private theatrical style" not in config.system_instruction
     assert config.temperature == settings.gemini_temperature
     assert config.max_output_tokens == settings.gemini_max_output_tokens
@@ -183,7 +183,7 @@ async def test_synthetic_owner_private_turn_flows_through_service_and_gemini_ada
     assert "BEGIN STORED OWNER-PRIVATE CONVERSATION HISTORY" in request["contents"]
     config = request["config"]
     assert "Owner-private daughter-role style" in config.system_instruction
-    assert "Guest and group communication style" not in config.system_instruction
+    assert "Selected guest-DM communication rules" not in config.system_instruction
     assert config.max_output_tokens == settings.gemini_max_output_tokens
     history = await database.recent_messages(conversation_key="owner:synthetic-private-test")
     assert [(item["role"], item["content"]) for item in history] == [
@@ -286,3 +286,66 @@ async def test_owner_private_history_survives_service_recreation_and_is_explaine
     assert "earlier application runs" in system_instruction
     assert "Do not say this is the first connection" in system_instruction
     assert "pre-reset shared history" in system_instruction
+
+
+async def test_synthetic_group_turn_uses_pseudonymous_speakers_and_external_persona(
+    conversation_pipeline,
+) -> None:
+    service, database, models, _, _, _ = conversation_pipeline
+    prompt = "Hello @YueTestBot, can you help our group?"
+    group_key = "group:telegram:-300"
+    await database.save_telegram_message(
+        conversation_key=group_key,
+        content="A synthetic message from the verified owner.",
+        origin=TelegramMessageOrigin(
+            owner_id=100,
+            chat_id=-300,
+            chat_type="supergroup",
+            telegram_user_id=100,
+            telegram_message_id=500,
+        ),
+    )
+
+    reply = await service.respond(
+        prompt,
+        conversation_key=group_key,
+        audience=ConversationAudience.GROUP,
+        third_party_context_consent=True,
+        telegram_message_origin=TelegramMessageOrigin(
+            owner_id=100,
+            chat_id=-300,
+            chat_type="supergroup",
+            telegram_user_id=201,
+            telegram_message_id=501,
+        ),
+    )
+
+    assert reply == _SYNTHETIC_RESPONSE
+    assert len(models.requests) == 1
+    request = models.requests[0]
+    assert (
+        "Verified owner (Dad): A synthetic message from the verified owner." in request["contents"]
+    )
+    assert f"Group participant 1: {prompt}" in request["contents"]
+    assert "201" not in request["contents"]
+    assert "100" not in request["contents"]
+    assert "Dad" in request["config"].system_instruction
+    assert "Never call another participant Dad" in request["config"].system_instruction
+    assert "strong-willed" in request["config"].system_instruction
+    assert "occasionally sarcastic" in request["config"].system_instruction
+    assert "Tanjiro" not in request["config"].system_instruction
+    assert "daughter" not in request["config"].system_instruction.casefold()
+    assert "Shaurya" not in request["contents"]
+
+    history = await database.recent_messages(
+        conversation_key="group:telegram:-300",
+        include_telegram_user_ids=True,
+    )
+    user_provenance = {
+        item["content"]: item.get("telegram_user_id") for item in history if item["role"] == "user"
+    }
+    assert user_provenance == {
+        "A synthetic message from the verified owner.": 100,
+        prompt: 201,
+    }
+    assert history[-1]["role"] == "assistant"

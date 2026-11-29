@@ -68,3 +68,6 @@ dist/
 /PROVIDER_GUIDE.md
 /GEMINI_*.md
 /MEMORY_LIFECYCLE.md
+
+# Local-only owner personality update instructions
+/LOCAL_PERSONALITY_UPDATE.md

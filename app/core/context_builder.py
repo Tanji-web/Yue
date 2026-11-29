@@ -4,22 +4,53 @@ from collections.abc import Sequence
 
 
 def build_transcript(
-    history: Sequence[dict[str, str]],
+    history: Sequence[dict[str, object]],
     *,
     char_budget: int,
     owner_private: bool = False,
+    group_owner_user_id: int | None = None,
 ) -> str:
-    """Build a bounded transcript; owner history is labelled as persisted records."""
+    """Build bounded history without leaking owner identity or raw Telegram IDs."""
     if char_budget <= 0:
         return ""
     pieces: list[str] = []
     used = 0
+    participant_ids = sorted(
+        {
+            int(item["telegram_user_id"])
+            for item in history
+            if item.get("role") == "user"
+            and isinstance(item.get("telegram_user_id"), int)
+            and not isinstance(item.get("telegram_user_id"), bool)
+        }
+    )
+    group_participants = [user_id for user_id in participant_ids if user_id != group_owner_user_id]
+    participant_labels = {
+        user_id: f"Group participant {index + 1}"
+        for index, user_id in enumerate(group_participants)
+    }
     for item in reversed(history):
         role = item.get("role")
-        content = item.get("content", "").strip()
+        content_value = item.get("content", "")
+        content = content_value.strip() if isinstance(content_value, str) else ""
         if role not in {"user", "assistant"} or not content:
             continue
-        label = "Shaurya" if role == "user" else "Yue"
+        if role == "assistant":
+            label = "Yue"
+        elif owner_private:
+            label = "Shaurya"
+        elif (
+            group_owner_user_id is not None
+            and item.get("telegram_user_id") == group_owner_user_id
+            and not isinstance(item.get("telegram_user_id"), bool)
+        ):
+            label = "Verified owner (Dad)"
+        elif isinstance(item.get("telegram_user_id"), int) and not isinstance(
+            item.get("telegram_user_id"), bool
+        ):
+            label = participant_labels[int(item["telegram_user_id"])]
+        else:
+            label = "User"
         block = f"{label}: {content}"
         if pieces and used + len(block) + 2 > char_budget:
             break
