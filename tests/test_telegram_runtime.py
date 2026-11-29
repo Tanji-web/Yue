@@ -1140,3 +1140,109 @@ def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, mon
         )
 
     assert asyncio.run(pending_cleanup()) is True
+
+
+def test_group_local_validation_uses_mock_without_changing_owner_provider(tmp_path) -> None:
+    group_id = -1001001
+    participant_id = 201
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=1101,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=1102,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=1103,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot local routing smoke test",
+            message_id=1104,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="That fixed reply confirms reply routing too.",
+            message_id=1105,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+            reply_to_msg_id=1104,
+            reply_target=SimpleNamespace(sender_id=FakeUser.id, chat_id=group_id),
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-stop",
+            message_id=1106,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        telegram_group_local_validation=True,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert owner_provider.closed
+    assert owner_provider.provider_id == "google_gemini"
+    assert owner_provider.data_boundary == "external"
+    assert owner_provider.calls == []
+    assert "local-only validation pilot" in events[0].replies[0]
+    assert "No group content will be sent to an external AI provider" in events[0].replies[0]
+    assert (
+        "No group content is sent to Google, Gemini, or another external AI service"
+        in (events[1].replies[0])
+    )
+    assert "local-only validation group" in events[2].replies[0]
+    assert "No external AI service receives them" in events[2].replies[0]
+    assert "Local Mock test successful" in events[3].replies[0]
+    assert "no language model was called" in events[3].replies[0]
+    assert "Local Mock test successful" in events[4].replies[0]
+    assert (
+        "Local-only validation does not send group content to external AI services"
+        in (events[5].replies[0])
+    )
+
+    async def verify_group_data():
+        history = await database.recent_messages(
+            conversation_key=f"group:telegram:{group_id}",
+            include_telegram_user_ids=True,
+        )
+        return history
+
+    history = asyncio.run(verify_group_data())
+    assert history == []

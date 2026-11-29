@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     telegram_owner_user_id: int | None = None
     telegram_allowed_dm_user_ids: str = ""
     telegram_allowed_group_ids: str = ""
+    # Uses a separate zero-network mock service for selected groups while leaving the
+    # owner's configured inference provider unchanged. Intended only for live routing tests.
+    telegram_group_local_validation: bool = False
     telegram_session_path: Path | None = None
 
     # Provider-specific outbound profile. Defaults match the zero-network mock.

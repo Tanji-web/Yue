@@ -11,14 +11,45 @@ the previous group prototype from being reused under the new individual opt-in r
 history and guest-DM history are preserved. The migration is recorded and is not repeated on
 subsequent starts.
 
+
+## Local-only live validation (recommended first)
+
+The owner may validate the actual Telegram group command, mention, reply, persistence, and
+withdrawal path without sending group content to an external model. Keep the owner's primary
+`INFERENCE_PROVIDER` unchanged and set this additional local flag in the private `.env`:
+
+```dotenv
+TELEGRAM_GROUP_LOCAL_VALIDATION=true
+```
+
+When one or more group IDs are owner-allowlisted, the group handler uses a separate local
+`MockInferenceProvider` and a matching local privacy profile. The owner's private chat continues
+to use its configured primary provider. The Mock adapter has no language model, does not inspect
+or echo the input, performs no network I/O, and returns a fixed diagnostic acknowledgement.
+The group notice changes to explain that no group content is sent to Google, Gemini, or another
+external AI service. Group opt-ins are recorded against provider ID `mock`.
+
+When local validation is finished, stop Yue and set
+`TELEGRAM_GROUP_LOCAL_VALIDATION=false`. Do not assume the earlier group opt-ins authorize
+external processing: participant records are provider-specific, so participants must read the
+then-current external notice and opt in again after the actual provider/use case has been approved.
+The external Gemini mode remains blocked unless the current provider terms and the real
+application use case and audience are eligible.
+
 ## Required gates
 
 1. The group ID must be explicitly listed in `TELEGRAM_ALLOWED_GROUP_IDS` (negative Telegram ID). Empty configuration means no group handler is registered.
 2. A real Telegram group owner/administrator must send `/yue-approve` in that allowlisted group. The command verifies admin status through Telegram and records the approving admin ID.
 3. Each participant whose directed messages may be processed must read `/yue-privacy` and send `/yue-enable`. The opt-in is saved by `(Owner_ID, Group_ID, User_ID)` and is valid only for that group, policy version, notice version, and configured provider.
-4. The configured provider must be the disclosed external `google_gemini` adapter, and the reviewed Paid-tier policy must permit `third_party` classification. The Gemini API Additional Terms (effective March 23, 2026) require the developer to be 18 or older, prohibit API clients directed towards or likely to be accessed by under-18s, and restrict use to professional or business purposes rather than consumer use. Do not enable external processing for a group or guest audience that includes minors, is likely to include minors, or whose eligibility/use case is uncertain. Yue does not collect or verify ages. The owner must not set the audience eligibility attestation unless it has been verified for the intended group/DM audience. Otherwise the group remains blocked.
+4. For external processing, the configured provider must be the disclosed external `google_gemini` adapter, and the reviewed Paid-tier policy must permit `third_party` classification. For the first live routing test, use the local-only validation mode described above instead. The Gemini API Additional Terms (effective March 23, 2026) require the developer to be 18 or older, prohibit API clients directed towards or likely to be accessed by under-18s, and restrict use to professional or business purposes rather than consumer use. Do not enable external processing for a group or guest audience that includes minors, is likely to include minors, or whose eligibility/use case is uncertain. Yue does not collect or verify ages. The owner must not set the audience eligibility attestation unless it has been verified for the intended group/DM audience. Otherwise the group remains blocked.
 
-## Suggested group description
+## Suggested group description for local-only validation
+
+> Yue is an AI-powered assistant being tested in this group in local-only mode. Only text messages from members who read `/yue-privacy` and individually opt in with `/yue-enable`, when directly mentioning or replying to Yue, may be stored in encrypted local SQLite. A deterministic local test adapter returns a fixed diagnostic response; it is not a language model and does not inspect message content. No group content is sent to Google, Gemini, or another external AI service. Ordinary group messages and messages from non-opted-in members are ignored. Use `/yue-stop` to withdraw; withdrawal deletes the locally stored group transcript.
+
+Use this description only while `TELEGRAM_GROUP_LOCAL_VALIDATION=true`. Do not imply that the local Mock adapter is a conversational AI model. The external-provider description below is for a different mode and must not be used for local validation.
+
+## Suggested group description for external-provider mode only
 
 > Yue is an AI-powered assistant in this group. This integration is intended only for eligible adult audiences. Only text messages that a member sends when directly mentioning or replying to Yue after individually opting in with `/yue-enable` may be stored encrypted locally and included with opted-in group context in a request to the operator's Google Gemini Paid API to generate a reply. Ordinary messages and messages from non-opted-in members are ignored. Read `/yue-privacy` for details; use `/yue-stop` to withdraw. Withdrawal deletes the locally stored group transcript. The operator does not enable Gemini processing for groups directed to or likely accessed by people under 18.
 

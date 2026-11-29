@@ -638,8 +638,8 @@ def _telegram_status() -> None:
         if group_id < 0
     }
     print(
-        "Owner private chat: selected Gemini text with "
-        "separate local-storage and external-AI consent."
+        "Owner private chat: selected Gemini text with separate local-storage "
+        "and external-AI consent."
     )
     print(
         "Selected guest DMs: "
@@ -649,6 +649,10 @@ def _telegram_status() -> None:
         "Selected groups: "
         f"{len(allowed_group_ids)} allowlisted ID(s); administrator approval and "
         "individual /yue-enable required."
+    )
+    print(
+        "Group local-only validation: "
+        f"{'enabled' if settings.telegram_group_local_validation else 'disabled'}"
     )
     print("Channels, media, history backfill, voice and proactive messages remain disabled.")
 

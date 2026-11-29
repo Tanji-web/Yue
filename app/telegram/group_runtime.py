@@ -22,6 +22,29 @@ from app.telegram.privacy import TelegramPrivacyService
 
 logger = logging.getLogger(__name__)
 
+LOCAL_GROUP_VALIDATION_NOTICE = (
+    "Yue is an AI-powered Telegram assistant. This group is running a local-only validation "
+    "mode. The group must be selected by Yue's owner and approved by a group administrator "
+    "before she can respond. The group description must disclose Yue's presence and this "
+    "local-only data-processing test.\n\n"
+    "When you read this notice and then send /yue-enable, you explicitly opt in for this one "
+    "group. Yue may store in encrypted local SQLite only text messages that YOU send when "
+    "you directly mention Yue or reply to one of Yue's messages. Those messages and a bounded "
+    "group transcript made only from individually opted-in participants are passed to Yue's "
+    "local Mock test adapter. The Mock adapter is not a language model: it does not inspect "
+    "or understand your message and returns a fixed diagnostic response. No group content is "
+    "sent to Google, Gemini, or another external AI service. Messages from non-opted-in members "
+    "are ignored and are not added to Yue's context. Ordinary group conversation, media, "
+    "attachments, stickers, voice, and history backfill are not processed. Do not send passwords, "
+    "login codes, API keys, financial credentials, medical details, or other sensitive personal "
+    "information; this test stores opted-in text locally.\n\n"
+    "Use /yue-stop to withdraw your participation. Because a group reply can depend on the "
+    "combined opted-in group transcript, withdrawal deletes the entire locally stored group "
+    "transcript and group-derived memories, not only your own lines. The group description is "
+    "a transparency notice; it does not replace your individual /yue-enable action."
+)
+
+
 GROUP_PRIVACY_NOTICE = (
     "Yue is an AI-powered Telegram assistant. This group must be selected by Yue's owner and "
     "approved by a group administrator before she can respond. The group description must "
@@ -62,11 +85,21 @@ def _third_party_egress_decision(
 ) -> DataEgressDecision:
     actual_provider_id = str(getattr(provider, "provider_id", "")).strip().casefold()
     actual_boundary = str(getattr(provider, "data_boundary", "unknown")).strip().casefold()
+    if actual_provider_id == "mock" and actual_boundary == "local":
+        # The deterministic Mock adapter has no model and performs no network I/O.
+        # This path exists solely to validate Telegram routing and local storage safely.
+        return evaluate_data_egress(
+            profile=provider_profile_from_settings(settings),
+            actual_provider_id=actual_provider_id,
+            actual_provider_boundary=actual_boundary,
+            classification=DataClassification.THIRD_PARTY,
+            third_party_context_consent=True,
+        )
     if actual_provider_id != "google_gemini" or actual_boundary != "external":
         return DataEgressDecision(
             False,
-            "The selected guest/group pilot currently supports only the disclosed external "
-            "Google Gemini Paid API. No content was sent to another provider.",
+            "The selected group pilot provider is not an approved local Mock or disclosed "
+            "external Google Gemini Paid API. No content was sent to an external provider.",
             actual_provider_id or "unknown",
             DataClassification.THIRD_PARTY,
         )
@@ -117,8 +150,15 @@ class TelegramGroupHandler:
         self.privacy = privacy
         self.started_at = started_at
         self.provider_id = str(provider.provider_id)
+        self.local_validation_mode = (
+            self.provider_id.casefold() == "mock"
+            and str(getattr(provider, "data_boundary", "unknown")).casefold() == "local"
+        )
         self.notice_seen: set[tuple[int, int]] = set()
         self.handled_message_ids: set[tuple[int, int]] = set()
+
+    def _privacy_notice(self) -> str:
+        return LOCAL_GROUP_VALIDATION_NOTICE if self.local_validation_mode else GROUP_PRIVACY_NOTICE
 
     @staticmethod
     def _chat_type(event: Any) -> str:
@@ -179,7 +219,7 @@ class TelegramGroupHandler:
             chat_type = self._chat_type(event)
 
             if command == "/yue-privacy":
-                await event.reply(GROUP_PRIVACY_NOTICE)
+                await event.reply(self._privacy_notice())
                 self.notice_seen.add((chat_id, sender_id))
                 return
 
@@ -192,8 +232,8 @@ class TelegramGroupHandler:
                 if await self.groups.has_pending_cleanup(owner_id=self.owner_id, group_id=chat_id):
                     await event.reply(
                         "A participant withdrawal is still awaiting transcript cleanup. "
-                        "The affected participant must retry /yue-stop "
-                        "before the group can be re-approved."
+                        "The affected participant must retry /yue-stop before the group "
+                        "can be re-approved."
                     )
                     return
                 already_authorized = await self.groups.is_group_authorized(
@@ -217,15 +257,24 @@ class TelegramGroupHandler:
                     chat_type=chat_type,
                     approved_by_user_id=sender_id,
                 )
-                await event.reply(
-                    "This group is approved for Yue's controlled pilot. The command records your "
-                    "administrator approval and confirmation that the "
-                    "group description clearly discloses "
-                    "Yue's AI presence and data processing, "
-                    "and that this group is not directed to or "
-                    "likely to be accessed by people under 18. Each participant "
-                    "must still read /yue-privacy and explicitly send /yue-enable."
-                )
+                if self.local_validation_mode:
+                    await event.reply(
+                        "This group is approved for Yue's local-only validation pilot. "
+                        "This records your administrator approval and confirmation that the "
+                        "group description discloses Yue's AI presence and local-only processing. "
+                        "No group content will be sent to an external AI provider in this mode. "
+                        "Each participant must still read /yue-privacy and explicitly send "
+                        "/yue-enable."
+                    )
+                else:
+                    await event.reply(
+                        "This group is approved for Yue's controlled pilot. The command records "
+                        "your administrator approval and confirmation that the group description "
+                        "clearly discloses Yue's AI presence and data processing, and that this "
+                        "group is not directed to or likely to be accessed by people under 18. "
+                        "Each participant must still read /yue-privacy and explicitly send "
+                        "/yue-enable."
+                    )
                 return
 
             is_authorized = await self.groups.is_group_authorized(
@@ -245,6 +294,11 @@ class TelegramGroupHandler:
                     owner_id=self.owner_id, group_id=chat_id
                 )
                 approval_status = "active" if is_authorized else "not active"
+                provider_mode = (
+                    "local Mock validation"
+                    if self.local_validation_mode
+                    else "external Gemini (policy-gated)"
+                )
                 processing_status = (
                     "paused pending withdrawal cleanup"
                     if cleanup_pending
@@ -252,11 +306,12 @@ class TelegramGroupHandler:
                 )
                 await event.reply(
                     "Yue group status\n"
-                    f"Owner allowlist: yes\n"
+                    "Owner allowlist: yes\n"
                     f"Administrator approval: {approval_status}\n"
                     f"Individually opted-in participants: {count}\n"
+                    f"Provider mode: {provider_mode}\n"
                     f"Processing: {processing_status}\n"
-                    "History backfill and proactive messages: ignored"
+                    "Ordinary messages, media, history backfill and proactive messages: ignored"
                 )
                 return
 
@@ -271,8 +326,8 @@ class TelegramGroupHandler:
                 self.notice_seen = {item for item in self.notice_seen if item[0] != chat_id}
                 if not deletion.wal_checkpointed:
                     await event.reply(
-                        "Yue's authorization was revoked and all participant "
-                        "opt-ins were disabled, "
+                        "Yue's authorization was revoked and all participant opt-ins were "
+                        "disabled, "
                         "but SQLite could not confirm the deletion checkpoint. The group remains "
                         "disabled; retry /yue-approve only after cleanup succeeds."
                     )
@@ -282,8 +337,10 @@ class TelegramGroupHandler:
                     "disabled and the locally stored group transcript and group-derived memories "
                     "were deleted."
                     if revoked or deletion.messages_deleted or deletion.memories_deleted
-                    else "Yue had no active authorization here; "
-                    "the local group transcript was cleared anyway."
+                    else (
+                        "Yue had no active authorization here; the local group transcript "
+                        "was cleared anyway."
+                    )
                 )
                 return
 
@@ -291,8 +348,8 @@ class TelegramGroupHandler:
                 if not is_authorized:
                     await event.reply(
                         "Yue is not enabled in this group. The owner must allowlist this group, "
-                        "then a group administrator must update the "
-                        "disclosure and send /yue-approve."
+                        "then a group administrator must update the disclosure and send "
+                        "/yue-approve."
                     )
                     return
                 if await self.groups.has_pending_cleanup(owner_id=self.owner_id, group_id=chat_id):
@@ -303,7 +360,7 @@ class TelegramGroupHandler:
                     return
                 if (chat_id, sender_id) not in self.notice_seen:
                     await event.reply(
-                        GROUP_PRIVACY_NOTICE
+                        self._privacy_notice()
                         + "\n\nPlease read this notice, then send /yue-enable again to opt in "
                         "for your messages in this group only."
                     )
@@ -326,12 +383,23 @@ class TelegramGroupHandler:
                     affirmative=True,
                     source_message_id=message_id,
                 )
-                await event.reply(
-                    "Your opt-in is active for this group. Yue will only respond to your text "
-                    "messages when you mention her or reply to one of her messages. Your opted-in "
-                    "messages and bounded opted-in group context may be stored locally and sent to "
-                    "Google Gemini under the notice you accepted. Use /yue-stop to withdraw."
-                )
+                if self.local_validation_mode:
+                    await event.reply(
+                        "Your opt-in is active for this local-only validation group. Yue will "
+                        "only respond to your text messages when you mention her or reply to one "
+                        "of her messages. Your opted-in messages and bounded opted-in group "
+                        "context are stored locally and passed only to the deterministic Mock "
+                        "test adapter. No external AI service receives them. "
+                        "Use /yue-stop to withdraw."
+                    )
+                else:
+                    await event.reply(
+                        "Your opt-in is active for this group. Yue will only respond to your "
+                        "text messages when you mention her or reply to one of her messages. "
+                        "Your opted-in messages and bounded opted-in group context may be stored "
+                        "locally and sent to Google Gemini under the notice you accepted. "
+                        "Use /yue-stop to withdraw."
+                    )
                 return
 
             if command == "/yue-stop":
@@ -360,11 +428,21 @@ class TelegramGroupHandler:
                     group_id=chat_id,
                     telegram_user_id=sender_id,
                 )
-                await event.reply(
-                    "Your group opt-in was revoked. Because the group transcript can contain "
-                    "combined context, Yue deleted the entire locally stored group transcript and "
-                    "group-derived memories. Content already sent to Google cannot be recalled."
-                )
+                if self.local_validation_mode:
+                    await event.reply(
+                        "Your group opt-in was revoked. Because the group transcript can contain "
+                        "combined context, Yue deleted the entire locally stored group transcript "
+                        "and group-derived memories. Local-only validation does not send group "
+                        "content to external AI services. Content that may have been sent under "
+                        "a previous provider configuration cannot be recalled."
+                    )
+                else:
+                    await event.reply(
+                        "Your group opt-in was revoked. Because the group transcript can contain "
+                        "combined context, Yue deleted the entire locally stored group transcript "
+                        "and group-derived memories. Content already sent to Google cannot be "
+                        "recalled."
+                    )
                 return
 
             if not is_authorized:
@@ -413,8 +491,8 @@ class TelegramGroupHandler:
             decision = _third_party_egress_decision(self.settings, self.provider)
             if not decision.allowed:
                 await event.reply(
-                    "Yue's third-party provider checks no longer permit this request. No content "
-                    "was sent to Google. " + decision.reason
+                    "Yue's provider checks no longer permit this request. No content "
+                    "was sent to an external provider. " + decision.reason
                 )
                 return
             reply = await self.service.respond(

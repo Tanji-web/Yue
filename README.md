@@ -47,18 +47,24 @@ Group processing is deliberately narrower than a general group chatbot:
 
 - The owner must add the group's **negative Telegram ID** to `TELEGRAM_ALLOWED_GROUP_IDS`. No other group is eligible.
 - A group owner/administrator must verify the group's description discloses Yue's AI presence and the message-processing boundary, then send `/yue-approve` in that group.
-- Each participant who wants Yue to process their messages must read `/yue-privacy` and send `/yue-enable` in that group. This single group-specific action covers encrypted local storage and the currently disclosed Google Gemini Paid API processing.
+- Each participant who wants Yue to process their messages must read `/yue-privacy` and send `/yue-enable` in that group. The grant is scoped to the group and the currently selected provider. In local validation mode it covers local storage and the deterministic Mock adapter only; in external mode it covers the separately disclosed provider processing.
 - Yue responds only to that opted-in participant's text when they directly mention Yue or reply to one of Yue's messages. Both triggers are supported.
 - Yue keeps the same shared core personality in groups and selected guest DMs; only owner-specific relationship framing and private memories are isolated. In groups, the configured owner is identified internally as `Verified owner (Dad)`, and no other participant is addressed as Dad. Brief expressive stage directions remain optional when contextually appropriate.
 - Ordinary group conversation, messages from non-opted-in participants, media, attachments, stickers, voice, video, and history backfill are not stored or sent for inference. No full member roster is collected.
-- `/yue-stop` revokes that participant's group opt-in and deletes the entire locally stored group transcript and any group-derived memories. `/yue-revoke` lets an administrator revoke the group's approval and clear its local transcript. Content already sent to Google cannot be recalled.
+- `/yue-stop` revokes that participant's group opt-in and deletes the entire locally stored group transcript and any group-derived memories. `/yue-revoke` lets an administrator revoke the group's approval and clear its local transcript. Content already sent to an external provider cannot be recalled.
 - The first v1.7 database upgrade deletes legacy group roster snapshots, old group consent rows, prior group transcripts and memories derived from those old group scopes. Owner-private and guest-DM history are preserved; this one-time migration is recorded.
 
-Suggested group description text (adapt it before adding Yue):
+For external-provider mode, any group description must accurately describe the provider and audience restrictions. Do not use the external-mode description below for a local-only validation group.
+
+Suggested group description for local-only validation:
+
+> Yue is an AI-powered assistant being tested in this group in local-only mode. Only text messages from members who read `/yue-privacy` and individually opt in with `/yue-enable`, when directly mentioning or replying to Yue, may be stored in encrypted local SQLite. A deterministic local test adapter returns a fixed diagnostic response; it is not a language model and does not inspect message content. No group content is sent to Google, Gemini, or another external AI service. Ordinary group messages and messages from non-opted-in members are ignored. Use `/yue-stop` to withdraw; withdrawal deletes the locally stored group transcript.
+
+Suggested group description text for a separately approved external-provider deployment (adapt it before adding Yue):
 
 > Yue is an AI-powered assistant in this group. This integration is intended only for eligible adult audiences and must not be used where the Gemini API client is directed to or likely to be accessed by people under 18. Only text messages that a member sends when directly mentioning or replying to Yue after individually opting in with `/yue-enable` may be stored encrypted locally and included with opted-in group context in a request to the operator's Google Gemini Paid API to generate a reply. Ordinary messages and messages from non-opted-in members are ignored. Read `/yue-privacy` for details; use `/yue-stop` to withdraw. Withdrawal deletes the locally stored group transcript. The operator must also verify that this application is being used for a permitted professional or business purpose, not consumer use.
 
-Group pilot commands: `/yue-privacy`, `/yue-approve`, `/yue-status`, `/yue-revoke`, `/yue-enable`, and `/yue-stop`. The group handler currently supports only the external Google Gemini Paid API and fails closed if another provider is selected or the provider policy does not allow `third_party` data. Google's current Gemini API Additional Terms restrict API use to professional or business purposes (not consumer use), require the developer to be at least 18, and prohibit API clients directed towards or likely to be accessed by under-18s. Do not set the operator attestations to unlock this path unless those conditions genuinely apply to the project and intended audience; the application does not verify ages.
+Group pilot commands: `/yue-privacy`, `/yue-approve`, `/yue-status`, `/yue-revoke`, `/yue-enable`, and `/yue-stop`. For the first live routing test, set `TELEGRAM_GROUP_LOCAL_VALIDATION=true` in the private `.env`: the selected group then uses a separate deterministic local Mock adapter, while the owner's private chat keeps its configured Gemini provider. The Mock adapter is not an LLM, does not inspect or echo messages, and makes no network requests; its fixed response verifies routing rather than personality quality. The flag is false by default. Local-mode opt-ins are provider-specific and do not authorize later external inference; participants must read the then-current notice and opt in again after any provider change. External Gemini group processing remains separately policy-gated. Google's current Gemini API Additional Terms restrict API use to professional or business purposes (not consumer use), require the developer to be at least 18, and prohibit API clients directed towards or likely to be accessed by under-18s. Do not set operator attestations to unlock this path unless those conditions genuinely apply to the project and intended audience; the application does not verify ages.
 
 ### Selected guest DMs
 
@@ -231,3 +237,8 @@ Yue is currently maintained as a personal experimental project. Keep changes foc
 ## License
 
 No open-source license has been selected yet. Until a license is added, all rights are reserved; publication of the source code should not be interpreted as permission to reuse, redistribute, or deploy it.
+
+
+### Controlled Telegram group pilot
+
+The selected-group pilot supports an optional local-only validation mode using Yue's deterministic, zero-network Mock adapter. The owner-private chat continues to use its configured provider. See [GROUP_PILOT.md](GROUP_PILOT.md) before enabling any group.

@@ -360,6 +360,7 @@ async def run_private_owner_listener(
     )
 
     provider: InferenceProvider | None = None
+    group_provider: InferenceProvider | None = None
     local_consents: TelegramConsentRepository | None = None
     provider_consents: TelegramProviderConsentRepository | None = None
     service: ConversationService | None = None
@@ -735,16 +736,37 @@ async def run_private_owner_listener(
         if any(group_id >= 0 for group_id in allowed_group_ids):
             raise ValueError("TELEGRAM_ALLOWED_GROUP_IDS must contain negative group IDs only")
         if allowed_group_ids:
+            group_settings = settings
+            group_provider_for_handler = provider
+            group_service_for_handler = service
+            if settings.telegram_group_local_validation:
+                # Keep the owner's configured provider and service untouched. The selected
+                # group gets a separate zero-network Mock adapter and a matching local profile.
+                group_settings = settings.model_copy(
+                    update={
+                        "inference_provider": "mock",
+                        "outbound_provider_name": "mock",
+                        "outbound_provider_tier": "local",
+                        "outbound_provider_boundary": "local",
+                    }
+                )
+                group_provider = create_provider(group_settings, credential_store=store)
+                group_provider_for_handler = group_provider
+                group_service_for_handler = ConversationService(
+                    settings=group_settings,
+                    database=database,
+                    inference=group_provider,
+                )
             group_handler = TelegramGroupHandler(
-                settings=settings,
+                settings=group_settings,
                 owner_id=owner_id,
                 yue_user_id=int(me.id),
                 yue_username=getattr(me, "username", None),
                 allowed_group_ids=allowed_group_ids,
                 client=client,
-                provider=provider,
+                provider=group_provider_for_handler,
                 database=database,
-                service=service,
+                service=group_service_for_handler,
                 groups=group_repository,
                 privacy=privacy,
                 started_at=started_at,
@@ -759,12 +781,23 @@ async def run_private_owner_listener(
     finally:
         for registered_handler in locals().get("registered_handlers", []):
             client.remove_event_handler(registered_handler)
-        close_provider = getattr(provider, "close", None) if provider is not None else None
+        close_group_provider = (
+            getattr(group_provider, "close", None) if group_provider is not None else None
+        )
         try:
-            if callable(close_provider):
-                await close_provider()
+            if (
+                group_provider is not None
+                and group_provider is not provider
+                and callable(close_group_provider)
+            ):
+                await close_group_provider()
         finally:
+            close_provider = getattr(provider, "close", None) if provider is not None else None
             try:
-                await client.disconnect()
+                if callable(close_provider):
+                    await close_provider()
             finally:
-                _secure_session_file(session_file)
+                try:
+                    await client.disconnect()
+                finally:
+                    _secure_session_file(session_file)
