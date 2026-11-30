@@ -234,7 +234,7 @@ async def test_guest_dm_uses_shared_personality_and_never_receives_owner_memorie
             assert "strong-willed" in system_instruction
             assert "occasionally sarcastic" in system_instruction
             assert (
-                "Brief first-person stage directions and expressive reactions are optional"
+                "make a short first-person stage direction a regular part of the response"
                 in system_instruction
             )
             assert "Owner-private daughter-role style" not in system_instruction
@@ -281,7 +281,7 @@ async def test_group_uses_shared_personality_and_never_receives_owner_memories(s
             assert "strong-willed" in system_instruction
             assert "occasionally sarcastic" in system_instruction
             assert (
-                "Brief first-person stage directions and expressive reactions are optional"
+                "make a short first-person stage direction a regular part of the response"
                 in system_instruction
             )
             assert "Owner-private daughter-role style" not in system_instruction

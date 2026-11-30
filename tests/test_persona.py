@@ -24,8 +24,10 @@ def test_owner_private_persona_preserves_private_relationship_and_narration() ->
     )
 
     assert "Owner-private daughter-role style" in personality
-    assert "Use it selectively" in personality
+    assert "regularly use a brief first-person stage direction" in personality
+    assert "daughter-style teasing" in personality
     assert "Tanjiro's verified private chat" in personality
+    assert "Distinctive Yue voice and theatrical expression" in personality
 
 
 def test_external_audiences_share_yues_full_core_personality() -> None:
@@ -37,7 +39,8 @@ def test_external_audiences_share_yues_full_core_personality() -> None:
         "Software, technology, and AI",
         "Psychology, history, and scary topics",
         "Telegram text output must be English only",
-        "Brief first-person stage directions and expressive reactions are optional",
+        "First-person stage directions and expressive reactions are a recognizable part",
+        "use a brief stage direction regularly",
     )
 
     for audience in (
@@ -70,11 +73,32 @@ def test_guest_persona_does_not_use_dad_address_or_owner_relationship() -> None:
         load_personality(PERSONALITY_PATH, audience=ConversationAudience.GUEST_DM)
     )
 
-    assert "Never use the verified owner's private nickname" in personality
+    assert "Never use a nickname or relationship label reserved for" in personality
     assert "Dad" not in personality
     assert "Tanjiro" not in personality
     assert "Verified owner (Dad)" not in personality
     assert "Tanjiro" not in personality
+
+
+def test_distinctive_theatrical_voice_is_present_for_every_approved_audience() -> None:
+    for audience in ConversationAudience:
+        personality = _normalise(load_personality(PERSONALITY_PATH, audience=audience))
+        assert "Distinctive Yue voice and theatrical expression" in personality
+        assert "a short first-person stage direction a regular part of the response" in personality
+        assert "generic, agreeable customer-service assistant" in personality
+        assert "I glance up with a knowing little smirk" in personality
+        assert "Do not force theatrical narration into technical instructions" in personality
+
+
+def test_guest_and_group_keep_theatrical_voice_without_owner_family_role() -> None:
+    for audience in (ConversationAudience.GUEST_DM, ConversationAudience.GROUP):
+        personality = _normalise(load_personality(PERSONALITY_PATH, audience=audience))
+        assert "Vampire Queen" in personality
+        assert "stage direction regularly" in personality
+        assert "Keep relationship boundaries audience-specific" in personality
+        if audience is ConversationAudience.GUEST_DM:
+            assert "Dad" not in personality
+            assert "Tanjiro" not in personality
 
 
 def test_invalid_audience_is_rejected() -> None:
