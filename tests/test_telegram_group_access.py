@@ -268,3 +268,43 @@ async def test_revoke_participant_is_idempotent_but_does_not_create_an_opt_in(
         chat_type="group",
         provider_id="google_gemini",
     )
+
+
+async def test_participant_count_can_be_scoped_to_provider_and_notice(repository) -> None:
+    from app.telegram.group_access import TELEGRAM_GROUP_LOCAL_NOTICE_VERSION
+
+    await repository.authorize_group(
+        owner_id=100,
+        group_id=-300,
+        chat_type="supergroup",
+        approved_by_user_id=400,
+        notice_version=TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+    )
+    await repository.enable_participant(
+        actor_user_id=201,
+        owner_id=100,
+        group_id=-300,
+        telegram_user_id=201,
+        chat_type="supergroup",
+        provider_id="mock",
+        affirmative=True,
+        notice_version=TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+    )
+    assert (
+        await repository.participant_count(
+            owner_id=100,
+            group_id=-300,
+            provider_id="mock",
+            notice_version=TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+        )
+        == 1
+    )
+    assert (
+        await repository.participant_count(
+            owner_id=100,
+            group_id=-300,
+            provider_id="google_gemini",
+            notice_version="2-google-gemini-paid",
+        )
+        == 0
+    )

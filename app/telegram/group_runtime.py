@@ -16,7 +16,11 @@ from app.inference.privacy import (
     provider_profile_from_settings,
 )
 from app.telegram.access import evaluate_telegram_access
-from app.telegram.group_access import TelegramGroupRepository
+from app.telegram.group_access import (
+    TELEGRAM_GROUP_GEMINI_NOTICE_VERSION,
+    TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+    TelegramGroupRepository,
+)
 from app.telegram.group_routing import command_name, is_reply_to_yue, is_yue_mentioned
 from app.telegram.privacy import TelegramPrivacyService
 
@@ -75,8 +79,9 @@ GROUP_PRIVACY_NOTICE = (
     "Use /yue-stop to withdraw your participation. Because a group reply can depend on the "
     "combined opted-in group transcript, withdrawal deletes the entire locally stored group "
     "transcript and group-derived memories, not only your own lines. Content already sent to "
-    "Google cannot be recalled. The group description is a transparency notice; it does not "
-    "replace your individual /yue-enable action."
+    "Google cannot be recalled. Yue does not automatically switch providers or retry when Gemini "
+    "fails; no AI-generated reply is produced for a failed request. The group description is a "
+    "transparency notice; it does not replace your individual /yue-enable action."
 )
 
 
@@ -153,6 +158,11 @@ class TelegramGroupHandler:
         self.local_validation_mode = (
             self.provider_id.casefold() == "mock"
             and str(getattr(provider, "data_boundary", "unknown")).casefold() == "local"
+        )
+        self.notice_version = (
+            TELEGRAM_GROUP_LOCAL_NOTICE_VERSION
+            if self.local_validation_mode
+            else TELEGRAM_GROUP_GEMINI_NOTICE_VERSION
         )
         self.notice_seen: set[tuple[int, int]] = set()
         self.handled_message_ids: set[tuple[int, int]] = set()
@@ -240,6 +250,7 @@ class TelegramGroupHandler:
                     owner_id=self.owner_id,
                     group_id=chat_id,
                     chat_type=chat_type,
+                    notice_version=self.notice_version,
                 )
                 if not already_authorized:
                     # Re-approval after revocation or a notice-version change must
@@ -256,6 +267,7 @@ class TelegramGroupHandler:
                     group_id=chat_id,
                     chat_type=chat_type,
                     approved_by_user_id=sender_id,
+                    notice_version=self.notice_version,
                 )
                 if self.local_validation_mode:
                     await event.reply(
@@ -268,12 +280,12 @@ class TelegramGroupHandler:
                     )
                 else:
                     await event.reply(
-                        "This group is approved for Yue's controlled pilot. The command records "
-                        "your administrator approval and confirmation that the group description "
-                        "clearly discloses Yue's AI presence and data processing, and that this "
-                        "group is not directed to or likely to be accessed by people under 18. "
-                        "Each participant must still read /yue-privacy and explicitly send "
-                        "/yue-enable."
+                        "This group is approved for Yue's Google Gemini Paid API pilot. "
+                        "The command "
+                        "records your administrator approval and confirmation that the group "
+                        "description discloses external Gemini processing, and that this group is "
+                        "not directed to or likely to be accessed by people under 18. Each "
+                        "participant must still read /yue-privacy and explicitly send /yue-enable."
                     )
                 return
 
@@ -281,6 +293,7 @@ class TelegramGroupHandler:
                 owner_id=self.owner_id,
                 group_id=chat_id,
                 chat_type=chat_type,
+                notice_version=self.notice_version,
             )
 
             if command == "/yue-status":
@@ -288,7 +301,10 @@ class TelegramGroupHandler:
                     await event.reply("Only a group administrator can view Yue's group status.")
                     return
                 count = await self.groups.participant_count(
-                    owner_id=self.owner_id, group_id=chat_id
+                    owner_id=self.owner_id,
+                    group_id=chat_id,
+                    provider_id=self.provider_id,
+                    notice_version=self.notice_version,
                 )
                 cleanup_pending = await self.groups.has_pending_cleanup(
                     owner_id=self.owner_id, group_id=chat_id
@@ -297,13 +313,19 @@ class TelegramGroupHandler:
                 provider_mode = (
                     "local Mock validation"
                     if self.local_validation_mode
-                    else "external Gemini (policy-gated)"
+                    else "Google Gemini Paid API (policy-gated)"
                 )
-                processing_status = (
-                    "paused pending withdrawal cleanup"
-                    if cleanup_pending
-                    else "available subject to participant consent"
-                )
+                if not is_authorized:
+                    processing_status = "disabled pending administrator approval"
+                elif cleanup_pending:
+                    processing_status = "paused pending withdrawal cleanup"
+                else:
+                    egress = _third_party_egress_decision(self.settings, self.provider)
+                    processing_status = (
+                        "available subject to participant consent"
+                        if egress.allowed
+                        else "blocked by provider privacy policy"
+                    )
                 await event.reply(
                     "Yue group status\n"
                     "Owner allowlist: yes\n"
@@ -382,6 +404,7 @@ class TelegramGroupHandler:
                     provider_id=self.provider_id,
                     affirmative=True,
                     source_message_id=message_id,
+                    notice_version=self.notice_version,
                 )
                 if self.local_validation_mode:
                     await event.reply(
@@ -466,6 +489,7 @@ class TelegramGroupHandler:
                 telegram_user_id=sender_id,
                 chat_type=chat_type,
                 provider_id=self.provider_id,
+                notice_version=self.notice_version,
             )
             entities = getattr(message, "entities", ()) or ()
             mentioned = is_yue_mentioned(

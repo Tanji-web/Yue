@@ -6,7 +6,11 @@ from dataclasses import dataclass
 from app.database.connection import Database, utc_now
 
 TELEGRAM_GROUP_POLICY_VERSION = "1"
+# A mode change is a material change to what group content leaves the device.
+# Separate versions force renewed admin approval and participant opt-in when switching.
 TELEGRAM_GROUP_NOTICE_VERSION = "1"
+TELEGRAM_GROUP_LOCAL_NOTICE_VERSION = "2-local-mock"
+TELEGRAM_GROUP_GEMINI_NOTICE_VERSION = "2-google-gemini-paid"
 
 
 def _positive_id(value: object, *, name: str) -> int:
@@ -316,14 +320,28 @@ class TelegramGroupRepository:
             )
             return await cursor.fetchone() is not None
 
-    async def participant_count(self, *, owner_id: int, group_id: int) -> int:
+    async def participant_count(
+        self,
+        *,
+        owner_id: int,
+        group_id: int,
+        provider_id: str | None = None,
+        notice_version: str | None = None,
+    ) -> int:
         _positive_id(owner_id, name="owner_id")
         if isinstance(group_id, bool) or not isinstance(group_id, int) or group_id >= 0:
             raise ValueError("group_id must be a negative Telegram chat ID")
+        query = (
+            "SELECT COUNT(*) FROM telegram_group_participants WHERE owner_id = ? "
+            "AND group_id = ? AND status = 'active'"
+        )
+        parameters: list[object] = [owner_id, group_id]
+        if provider_id is not None:
+            query += " AND provider_id = ?"
+            parameters.append(_provider_id(provider_id))
+        if notice_version is not None:
+            query += " AND notice_version = ?"
+            parameters.append(_version(notice_version, name="notice_version"))
         async with self.database.connection() as db:
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM telegram_group_participants WHERE owner_id = ? "
-                "AND group_id = ? AND status = 'active'",
-                (owner_id, group_id),
-            )
+            cursor = await db.execute(query, tuple(parameters))
             return int((await cursor.fetchone())[0])

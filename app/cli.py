@@ -651,9 +651,15 @@ def _telegram_status() -> None:
         "individual /yue-enable required."
     )
     print(
-        "Group local-only validation: "
-        f"{'enabled' if settings.telegram_group_local_validation else 'disabled'}"
+        "Group inference: "
+        + (
+            "Google Gemini Paid API (explicitly enabled; privacy-gated)"
+            if settings.telegram_group_ai_enabled
+            else "local Mock (default; external group AI disabled)"
+        )
     )
+    if settings.telegram_group_local_validation:
+        print("Legacy local-validation flag: enabled (compatibility setting only).")
     print("Channels, media, history backfill, voice and proactive messages remain disabled.")
 
 

@@ -262,24 +262,46 @@ def eligible_settings(tmp_path, **overrides) -> Settings:
     return settings
 
 
-def _listener(*, settings, events, store, database, provider=None):
+def _listener(*, settings, events, store, database, provider=None, group_provider=None):
     provider = provider or FakeGeminiProvider()
     clients: list[FakeClient] = []
+    created_group_providers = []
+    created_group_settings = []
+    original_create_provider = runtime.create_provider
 
     def client_factory(*args, **kwargs):
         client = FakeClient(*args, events_to_emit=events, **kwargs)
         clients.append(client)
         return client
 
-    asyncio.run(
-        runtime.run_private_owner_listener(
-            settings=settings,
-            store=store,
-            client_factory=client_factory,
-            events_module=FakeEvents,
-            database=database,
-            inference=provider,
+    def create_synthetic_group_provider(group_settings, *, credential_store):
+        created_group_settings.append(group_settings)
+        if settings.telegram_group_ai_enabled:
+            selected = group_provider or FakeGeminiProvider()
+        else:
+            selected = original_create_provider(group_settings, credential_store=credential_store)
+        created_group_providers.append(selected)
+        return selected
+
+    runtime.create_provider = create_synthetic_group_provider
+
+    try:
+        asyncio.run(
+            runtime.run_private_owner_listener(
+                settings=settings,
+                store=store,
+                client_factory=client_factory,
+                events_module=FakeEvents,
+                database=database,
+                inference=provider,
+            )
         )
+    finally:
+        runtime.create_provider = original_create_provider
+
+    clients[0].group_provider = created_group_providers[0] if created_group_providers else None
+    clients[0].group_provider_settings = (
+        created_group_settings[0] if created_group_settings else None
     )
     return clients[0], provider
 
@@ -739,30 +761,34 @@ def test_group_requires_owner_allowlist_admin_approval_and_individual_opt_in(tmp
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
-    client, provider = _listener(
+    client, owner_provider = _listener(
         settings=settings,
         events=events,
         store=configured_store(owner_id=200),
         database=database,
     )
+    group_provider = client.group_provider
 
     assert client.disconnected
+    assert owner_provider.calls == []
+    assert group_provider is not None
     assert "AI-powered Telegram assistant" in events[0].replies[0]
-    assert "approved for Yue's controlled pilot" in events[1].replies[0]
+    assert "approved for Yue's Google Gemini Paid API pilot" in events[1].replies[0]
     assert "Please read this notice" in events[2].replies[0]
     assert "Your opt-in is active" in events[3].replies[0]
-    assert events[4].replies == [provider.response]
-    assert events[5].replies == [provider.response]
+    assert events[4].replies == [group_provider.response]
+    assert events[5].replies == [group_provider.response]
     assert "I haven't stored or sent your message" in events[6].replies[0]
     assert events[7].replies == []
-    assert len(provider.calls) == 2
+    assert len(group_provider.calls) == 2
     assert all(
         call["data_classification"] is DataClassification.THIRD_PARTY
         and call["third_party_context_consent"] is True
-        for call in provider.calls
+        for call in group_provider.calls
     )
     assert asyncio.run(database.message_count()) == 4
 
@@ -843,6 +869,7 @@ def test_group_participant_withdrawal_deletes_entire_group_context(tmp_path) -> 
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -925,6 +952,7 @@ def test_non_opted_in_group_member_cannot_clear_shared_transcript(tmp_path) -> N
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -999,6 +1027,7 @@ def test_group_admin_revocation_clears_context_and_replies(tmp_path) -> None:
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -1106,6 +1135,7 @@ def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, mon
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -1120,7 +1150,7 @@ def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, mon
         return await original_erase(self, conversation_key)
 
     monkeypatch.setattr(TelegramPrivacyService, "erase_telegram_scope", fail_withdrawal_erase_once)
-    client, provider = _listener(
+    client, owner_provider = _listener(
         settings=settings,
         events=events,
         store=configured_store(owner_id=200),
@@ -1128,7 +1158,8 @@ def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, mon
     )
 
     assert client.disconnected
-    assert len(provider.calls) == 1
+    assert owner_provider.calls == []
+    assert len(client.group_provider.calls) == 1
     assert "paused" in events[7].replies[0].casefold()
     assert asyncio.run(database.message_count()) == 2
 
@@ -1229,6 +1260,7 @@ def test_group_local_validation_uses_mock_without_changing_owner_provider(tmp_pa
     )
     assert "local-only validation group" in events[2].replies[0]
     assert "No external AI service receives them" in events[2].replies[0]
+    assert client.group_provider.provider_id == "mock"
     assert "Local Mock test successful" in events[3].replies[0]
     assert "no language model was called" in events[3].replies[0]
     assert "Local Mock test successful" in events[4].replies[0]
@@ -1246,3 +1278,289 @@ def test_group_local_validation_uses_mock_without_changing_owner_provider(tmp_pa
 
     history = asyncio.run(verify_group_data())
     assert history == []
+
+
+def test_group_ai_is_off_by_default_even_when_legacy_local_flag_is_false(tmp_path) -> None:
+    group_id = -1002002
+    participant_id = 202
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=1201,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-privacy",
+            message_id=1202,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=1203,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot local default isolation check",
+            message_id=1204,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        telegram_group_local_validation=False,
+        telegram_group_ai_enabled=False,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert owner_provider.calls == []
+    assert "local-only validation pilot" in events[0].replies[0]
+    assert "No external AI service receives them" in events[2].replies[0]
+    assert client.group_provider.provider_id == "mock"
+    assert "Local Mock test successful" in events[3].replies[0]
+
+
+def test_group_gemini_uses_separate_provider_after_fresh_approval_and_opt_in(tmp_path) -> None:
+    from app.telegram.group_access import (
+        TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+        TelegramGroupRepository,
+    )
+
+    group_id = -1003003
+    participant_id = 203
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-status",
+            message_id=1301,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=1302,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-status",
+            message_id=1303,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot before fresh consent",
+            message_id=1304,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-privacy",
+            message_id=1305,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=1306,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot synthetic external-provider test",
+            message_id=1307,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        telegram_group_local_validation=False,
+        telegram_group_ai_enabled=True,
+        telegram_group_provider="google_gemini",
+        outbound_allowed_classifications="public,personal,third_party",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+
+    async def seed_previous_local_approval() -> None:
+        await database.initialize()
+        groups = TelegramGroupRepository(database)
+        await groups.authorize_group(
+            owner_id=200,
+            group_id=group_id,
+            chat_type="supergroup",
+            approved_by_user_id=400,
+            notice_version=TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+        )
+        await groups.enable_participant(
+            actor_user_id=participant_id,
+            owner_id=200,
+            group_id=group_id,
+            telegram_user_id=participant_id,
+            chat_type="supergroup",
+            provider_id="mock",
+            affirmative=True,
+            notice_version=TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
+        )
+
+    asyncio.run(seed_previous_local_approval())
+    group_provider = FakeGeminiProvider("Synthetic Gemini group response")
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+        group_provider=group_provider,
+    )
+
+    assert client.disconnected
+    assert owner_provider.calls == []
+    assert group_provider.closed
+    assert client.group_provider_settings.inference_provider == "google_gemini"
+    assert "Administrator approval: not active" in events[0].replies[0]
+    assert "Individually opted-in participants: 0" in events[0].replies[0]
+    assert "Google Gemini Paid API pilot" in events[1].replies[0]
+    assert "Administrator approval: active" in events[2].replies[0]
+    assert "Individually opted-in participants: 0" in events[2].replies[0]
+    assert "I haven't stored or sent your message" in events[3].replies[0]
+    assert "Google Gemini Paid API" in events[4].replies[0]
+    assert "opt-in is active for this group" in events[5].replies[0]
+    assert "Synthetic Gemini group response" in events[6].replies[0]
+    assert len(group_provider.calls) == 1
+    assert group_provider.calls[0]["data_classification"] is DataClassification.THIRD_PARTY
+    assert group_provider.calls[0]["third_party_context_consent"] is True
+
+
+def test_group_gemini_is_blocked_when_third_party_egress_is_not_approved(tmp_path) -> None:
+    group_id = -1004004
+    participant_id = 204
+    events = [
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-approve",
+            message_id=1401,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-privacy",
+            message_id=1402,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="/yue-enable",
+            message_id=1403,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=participant_id,
+            chat_id=group_id,
+            text="@YueTestBot must remain blocked",
+            message_id=1404,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        telegram_group_ai_enabled=True,
+        outbound_allowed_classifications="public,personal",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    group_provider = FakeGeminiProvider("This must never be called")
+
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+        group_provider=group_provider,
+    )
+
+    assert client.disconnected
+    assert owner_provider.calls == []
+    assert group_provider.calls == []
+    assert "does not permit third-party data" in events[2].replies[0]
+    assert "I haven't stored or sent your message" in events[3].replies[0]
+
+
+def test_group_ai_provider_mismatch_fails_without_fallback(tmp_path) -> None:
+    group_id = -1005005
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_group_ids=str(group_id),
+        telegram_group_local_validation=False,
+        telegram_group_ai_enabled=True,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    owner_provider = FakeGeminiProvider()
+    mismatched_provider = SimpleNamespace(provider_id="mock", data_boundary="local")
+
+    with pytest.raises(RuntimeError, match="will not fall back"):
+        _listener(
+            settings=settings,
+            events=[],
+            store=configured_store(owner_id=200),
+            database=database,
+            provider=owner_provider,
+            group_provider=mismatched_provider,
+        )
+
+    assert owner_provider.calls == []
+    assert owner_provider.closed

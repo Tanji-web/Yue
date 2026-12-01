@@ -65,9 +65,11 @@ class Settings(BaseSettings):
     telegram_owner_user_id: int | None = None
     telegram_allowed_dm_user_ids: str = ""
     telegram_allowed_group_ids: str = ""
-    # Uses a separate zero-network mock service for selected groups while leaving the
-    # owner's configured inference provider unchanged. Intended only for live routing tests.
+    # Group inference is isolated from the owner's private provider. The safe default is
+    # a separate local Mock adapter; external group AI requires an explicit second switch.
     telegram_group_local_validation: bool = False
+    telegram_group_ai_enabled: bool = False
+    telegram_group_provider: str = "google_gemini"
     telegram_session_path: Path | None = None
 
     # Provider-specific outbound profile. Defaults match the zero-network mock.
@@ -102,6 +104,26 @@ class Settings(BaseSettings):
         if self.response_pacing_max_seconds < self.response_pacing_min_seconds:
             raise ValueError("RESPONSE_PACING_MAX_SECONDS must be >= RESPONSE_PACING_MIN_SECONDS")
         return self
+
+    @model_validator(mode="after")
+    def validate_group_provider_mode(self) -> Settings:
+        if self.telegram_group_ai_enabled and self.telegram_group_local_validation:
+            raise ValueError(
+                "TELEGRAM_GROUP_AI_ENABLED and TELEGRAM_GROUP_LOCAL_VALIDATION cannot both be true"
+            )
+        if self.telegram_group_ai_enabled and self.telegram_group_provider != "google_gemini":
+            raise ValueError(
+                "TELEGRAM_GROUP_PROVIDER must be google_gemini when group AI is enabled"
+            )
+        return self
+
+    @field_validator("telegram_group_provider")
+    @classmethod
+    def validate_telegram_group_provider(cls, value: str) -> str:
+        value = value.strip().casefold()
+        if value != "google_gemini":
+            raise ValueError("TELEGRAM_GROUP_PROVIDER currently supports only google_gemini")
+        return value
 
     @field_validator("inference_provider")
     @classmethod
