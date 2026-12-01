@@ -19,6 +19,7 @@ from app.inference.privacy import (
     classify_message_data,
     contains_sensitive_markers,
     evaluate_data_egress,
+    evaluate_group_third_party_egress,
     provider_profile_from_settings,
 )
 
@@ -139,7 +140,8 @@ class GeminiAdapter:
     ) -> None:
         self.model = model
         self.temperature = temperature
-        self.privacy_profile = provider_profile_from_settings(settings or Settings())
+        self.settings = settings or Settings()
+        self.privacy_profile = provider_profile_from_settings(self.settings)
         # One explicit request per user action. Do not let the SDK silently
         # repeat quota-consuming calls; callers receive a safe, classified error.
         self.client = genai.Client(
@@ -162,13 +164,22 @@ class GeminiAdapter:
     ) -> None:
         if contains_sensitive_markers(evidence_text):
             classification = DataClassification.SENSITIVE
-        decision = evaluate_data_egress(
-            profile=self.privacy_profile,
-            actual_provider_id=self.provider_id,
-            actual_provider_boundary=self.data_boundary,
-            classification=classification,
-            third_party_context_consent=third_party_context_consent,
-        )
+        if classification is DataClassification.GROUP_THIRD_PARTY:
+            decision = evaluate_group_third_party_egress(
+                self.settings,
+                actual_provider_id=self.provider_id,
+                actual_provider_boundary=self.data_boundary,
+                third_party_context_consent=third_party_context_consent,
+                profile=self.privacy_profile,
+            )
+        else:
+            decision = evaluate_data_egress(
+                profile=self.privacy_profile,
+                actual_provider_id=self.provider_id,
+                actual_provider_boundary=self.data_boundary,
+                classification=classification,
+                third_party_context_consent=third_party_context_consent,
+            )
         if not decision.allowed:
             raise OutboundDataBlocked(decision.reason)
 

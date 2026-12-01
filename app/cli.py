@@ -26,6 +26,7 @@ from app.inference.image_input import (
 from app.inference.privacy import (
     DataClassification,
     evaluate_data_egress,
+    evaluate_group_third_party_egress,
     format_privacy_status,
     provider_profile_from_settings,
 )
@@ -178,6 +179,31 @@ def _provider_status() -> None:
                 actual_provider_id=selected.provider_id,
                 actual_provider_boundary=selected.data_boundary,
             )
+        )
+    group_provider = provider_descriptor(settings.telegram_group_provider)
+    print()
+    print(f"Telegram group provider: {group_provider.display_name} ({group_provider.provider_id})")
+    group_ai_state = "enabled" if settings.telegram_group_ai_enabled else "disabled"
+    print(f"Telegram group AI switch: {group_ai_state}")
+    print(
+        "Telegram group-only third-party egress switch: "
+        f"{'enabled' if settings.telegram_group_third_party_egress_enabled else 'disabled'}"
+    )
+    if group_provider.data_boundary == "external":
+        group_decision = evaluate_group_third_party_egress(
+            settings,
+            actual_provider_id=group_provider.provider_id,
+            actual_provider_boundary=group_provider.data_boundary,
+            third_party_context_consent=True,
+        )
+        group_status = "AVAILABLE" if group_decision.allowed else "BLOCKED"
+        print(
+            "Group-only third-party egress (assuming exact-scope participant consent): "
+            f"{group_status} — {group_decision.reason}"
+        )
+        print(
+            "This group-only decision does not widen the global owner-private or guest-DM "
+            "third-party allowlist."
         )
     print("No automatic provider fallback is configured.")
     print("Change INFERENCE_PROVIDER in .env to select another registered provider.")

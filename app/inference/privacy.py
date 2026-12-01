@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -16,6 +16,7 @@ class DataClassification(StrEnum):
     PUBLIC = "public"
     PERSONAL = "personal"
     THIRD_PARTY = "third_party"
+    GROUP_THIRD_PARTY = "group_third_party"
     SENSITIVE = "sensitive"
     UNKNOWN = "unknown"
 
@@ -62,8 +63,10 @@ def classify_message_data(*, audience: str, text: str) -> DataClassification:
         return DataClassification.SENSITIVE
     if audience == "owner_private":
         return DataClassification.PERSONAL
-    if audience in {"guest_dm", "group"}:
+    if audience == "guest_dm":
         return DataClassification.THIRD_PARTY
+    if audience == "group":
+        return DataClassification.GROUP_THIRD_PARTY
     return DataClassification.UNKNOWN
 
 
@@ -190,7 +193,8 @@ def evaluate_data_egress(
     if not profile.account_tier.strip():
         return deny("The provider account tier has not been identified.")
     if (
-        selected_classification is DataClassification.THIRD_PARTY
+        selected_classification
+        in {DataClassification.THIRD_PARTY, DataClassification.GROUP_THIRD_PARTY}
         and not third_party_context_consent
     ):
         return deny("Verified consent for every affected person in this exact context is missing.")
@@ -200,6 +204,7 @@ def evaluate_data_egress(
         in {
             DataClassification.PERSONAL,
             DataClassification.THIRD_PARTY,
+            DataClassification.GROUP_THIRD_PARTY,
         }
         and profile.account_tier.strip().casefold() != "paid"
     ):
@@ -281,6 +286,60 @@ def evaluate_data_egress(
         "Provider eligibility, retention, training, review and data-classification checks passed.",
         expected_provider,
         selected_classification,
+    )
+
+
+def evaluate_group_third_party_egress(
+    settings: Settings,
+    *,
+    actual_provider_id: str,
+    actual_provider_boundary: str,
+    third_party_context_consent: bool,
+    profile: ProviderPrivacyProfile | None = None,
+    today: date | None = None,
+) -> DataEgressDecision:
+    """Evaluate the separately controlled group-only third-party egress route.
+
+    This narrowly adds GROUP_THIRD_PARTY to a copy of the reviewed provider profile only
+    for Telegram group inference. The global profile used by owner-private and
+    guest-DM paths is never mutated or widened. Callers must supply the result of
+    the exact-scope group-consent checks; this function does not create consent.
+    """
+    provider_id = str(actual_provider_id or "").strip().casefold()
+    boundary = str(actual_provider_boundary or "").strip().casefold()
+
+    def deny(reason: str) -> DataEgressDecision:
+        return DataEgressDecision(
+            False,
+            reason,
+            provider_id or "unknown",
+            DataClassification.GROUP_THIRD_PARTY,
+        )
+
+    if not settings.telegram_group_ai_enabled:
+        return deny("Telegram group AI is disabled; no group content was sent externally.")
+    if not settings.telegram_group_third_party_egress_enabled:
+        return deny(
+            "The separate group-only third-party egress switch is disabled; "
+            "no group content was sent externally."
+        )
+    if boundary != "external":
+        return deny("Group third-party egress requires a reviewed external provider profile.")
+
+    base_profile = profile or provider_profile_from_settings(settings)
+    group_profile = replace(
+        base_profile,
+        allowed_classifications=(
+            base_profile.allowed_classifications | {DataClassification.GROUP_THIRD_PARTY}
+        ),
+    )
+    return evaluate_data_egress(
+        profile=group_profile,
+        actual_provider_id=provider_id,
+        actual_provider_boundary=boundary,
+        classification=DataClassification.GROUP_THIRD_PARTY,
+        third_party_context_consent=third_party_context_consent,
+        today=today,
     )
 
 

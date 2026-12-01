@@ -107,3 +107,13 @@ def test_group_ai_cannot_be_enabled_while_local_validation_is_enabled() -> None:
 def test_group_provider_is_restricted_to_supported_external_adapter() -> None:
     with pytest.raises(ValueError, match="currently supports only google_gemini"):
         Settings(_env_file=None, telegram_group_provider="openrouter")
+
+
+def test_group_third_party_egress_is_disabled_by_default() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.telegram_group_third_party_egress_enabled is False
+
+
+def test_group_third_party_egress_requires_group_ai_switch() -> None:
+    with pytest.raises(ValueError, match="requires TELEGRAM_GROUP_AI_ENABLED=true"):
+        Settings(_env_file=None, telegram_group_third_party_egress_enabled=True)

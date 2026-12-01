@@ -12,7 +12,7 @@ from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
 from app.database.connection import Database, TelegramMessageOrigin
 from app.inference.gemini import GeminiAdapter
-from app.inference.privacy import DataClassification
+from app.inference.privacy import DataClassification, provider_profile_from_settings
 from tests.helpers import TEST_PERSONALITY_PATH, FakeVault
 
 _SYNTHETIC_PROMPT = "In one sentence, explain why sunlight makes the sky look blue."
@@ -291,7 +291,9 @@ async def test_owner_private_history_survives_service_recreation_and_is_explaine
 async def test_synthetic_group_turn_uses_pseudonymous_speakers_and_external_persona(
     conversation_pipeline,
 ) -> None:
-    service, database, models, _, _, _ = conversation_pipeline
+    service, database, models, _, settings, _ = conversation_pipeline
+    settings.telegram_group_ai_enabled = True
+    settings.telegram_group_third_party_egress_enabled = True
     prompt = "Hello @YueTestBot, can you help our group?"
     group_key = "group:telegram:-300"
     await database.save_telegram_message(
@@ -349,3 +351,33 @@ async def test_synthetic_group_turn_uses_pseudonymous_speakers_and_external_pers
         prompt: 201,
     }
     assert history[-1]["role"] == "assistant"
+
+
+async def test_group_only_egress_override_does_not_enable_guest_dm_egress(
+    conversation_pipeline,
+) -> None:
+    service, database, models, fake_client, settings, client_construction = conversation_pipeline
+    settings.telegram_group_ai_enabled = True
+    settings.telegram_group_third_party_egress_enabled = True
+    settings.outbound_allowed_classifications = "public,personal"
+    service._provider_privacy_profile = provider_profile_from_settings(settings)
+    service.inference.set_privacy_profile(service._provider_privacy_profile)
+
+    group_reply = await service.respond(
+        _SYNTHETIC_PROMPT,
+        conversation_key="group:-1001234567890",
+        audience=ConversationAudience.GROUP,
+        third_party_context_consent=True,
+    )
+    assert group_reply == _SYNTHETIC_RESPONSE
+    assert len(models.requests) == 1
+
+    guest_reply = await service.respond(
+        _SYNTHETIC_PROMPT,
+        conversation_key="guest:synthetic-guest-test",
+        audience=ConversationAudience.GUEST_DM,
+        third_party_context_consent=True,
+    )
+    assert "haven't sent its content" in guest_reply
+    assert len(models.requests) == 1
+    assert len(client_construction) == 1

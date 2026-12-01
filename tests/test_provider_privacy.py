@@ -8,6 +8,7 @@ from app.inference.privacy import (
     ProviderPrivacyProfile,
     classify_message_data,
     evaluate_data_egress,
+    evaluate_group_third_party_egress,
     format_privacy_status,
     provider_profile_from_settings,
 )
@@ -506,3 +507,92 @@ def test_privacy_status_discloses_limited_unspecified_retention_and_disabled_ima
 def test_unknown_retention_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="OUTBOUND_RETENTION_MODE"):
         Settings(_env_file=None, outbound_retention_mode="whatever")
+
+
+def _approved_group_gemini_settings(**overrides) -> Settings:
+    values = {
+        "inference_provider": "google_gemini",
+        "telegram_group_ai_enabled": True,
+        "telegram_group_third_party_egress_enabled": False,
+        "outbound_provider_name": "google_gemini",
+        "outbound_provider_tier": "paid",
+        "outbound_provider_boundary": "external",
+        "outbound_application_use_case": "professional",
+        "outbound_application_use_case_confirmed": True,
+        "outbound_data_policy_reviewed": True,
+        "outbound_data_policy_url": "https://ai.google.dev/gemini-api/terms",
+        "outbound_data_policy_revision": "terms-effective-2026-03-23",
+        "outbound_data_policy_valid_until": date.today() + timedelta(days=30),
+        "outbound_consumer_use_allowed": False,
+        "outbound_developer_eligibility_confirmed": True,
+        "outbound_audience_eligibility_confirmed": True,
+        "outbound_training_status": "not_used",
+        "outbound_human_review_status": "possible",
+        "outbound_human_review_disclosed": True,
+        "outbound_retention_days": None,
+        "outbound_retention_verified": True,
+        "outbound_retention_mode": "limited_unspecified",
+        "outbound_retention_uncertainty_accepted": True,
+        "outbound_allowed_classifications": "public,personal",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+def test_group_third_party_egress_is_blocked_without_group_only_switch() -> None:
+    settings = _approved_group_gemini_settings()
+    result = evaluate_group_third_party_egress(
+        settings,
+        actual_provider_id="google_gemini",
+        actual_provider_boundary="external",
+        third_party_context_consent=True,
+    )
+    assert not result.allowed
+    assert "group-only third-party egress switch is disabled" in result.reason
+
+
+def test_group_only_override_does_not_widen_global_third_party_allowlist() -> None:
+    settings = _approved_group_gemini_settings(
+        telegram_group_third_party_egress_enabled=True,
+    )
+    group_result = evaluate_group_third_party_egress(
+        settings,
+        actual_provider_id="google_gemini",
+        actual_provider_boundary="external",
+        third_party_context_consent=True,
+    )
+    global_result = evaluate_data_egress(
+        profile=provider_profile_from_settings(settings),
+        actual_provider_id="google_gemini",
+        actual_provider_boundary="external",
+        classification=DataClassification.THIRD_PARTY,
+        third_party_context_consent=True,
+    )
+
+    assert group_result.allowed
+    assert not global_result.allowed
+    assert "does not permit third_party" in global_result.reason
+
+
+def test_group_only_override_still_requires_exact_scope_participant_consent() -> None:
+    settings = _approved_group_gemini_settings(
+        telegram_group_third_party_egress_enabled=True,
+    )
+    result = evaluate_group_third_party_egress(
+        settings,
+        actual_provider_id="google_gemini",
+        actual_provider_boundary="external",
+        third_party_context_consent=False,
+    )
+    assert not result.allowed
+    assert "consent for every affected person" in result.reason
+
+
+def test_group_messages_have_a_separate_classification_from_guest_dm_messages() -> None:
+    assert (
+        classify_message_data(audience="guest_dm", text="Hello") is DataClassification.THIRD_PARTY
+    )
+    assert (
+        classify_message_data(audience="group", text="Hello")
+        is DataClassification.GROUP_THIRD_PARTY
+    )
