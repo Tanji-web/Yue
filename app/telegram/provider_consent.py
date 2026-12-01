@@ -40,7 +40,7 @@ class ProviderConsentStatus:
 
 
 class TelegramProviderConsentRepository:
-    """Persist separate owner approval for external AI processing in one private chat.
+    """Persist separate participant approval for external AI in one private chat.
 
     This approval is intentionally distinct from ``telegram_consents``, which only
     authorizes local application processing/storage. Records contain consent metadata,
@@ -51,13 +51,15 @@ class TelegramProviderConsentRepository:
         self.database = database
 
     @staticmethod
-    def _validate_owner_scope(
+    def _validate_private_scope(
         *, actor_user_id: int, telegram_user_id: int, chat_id: int, chat_type: str
     ) -> None:
         if not _positive_id(telegram_user_id):
             raise ValueError("Telegram user ID must be a positive integer")
         if not _positive_id(chat_id) or chat_id != telegram_user_id:
-            raise ValueError("External AI consent is restricted to the owner's private chat")
+            raise ValueError(
+                "External AI consent is restricted to the participant's own private chat"
+            )
         if chat_type != "private":
             raise ValueError("External AI consent is restricted to private chats")
         if not _positive_id(actor_user_id) or actor_user_id != telegram_user_id:
@@ -74,9 +76,11 @@ class TelegramProviderConsentRepository:
         affirmative: bool,
         policy_version: str = TELEGRAM_PROVIDER_CONSENT_POLICY_VERSION,
         notice_version: str = TELEGRAM_PROVIDER_CONSENT_NOTICE_VERSION,
+        local_policy_version: str = TELEGRAM_CONSENT_POLICY_VERSION,
+        local_notice_version: str = TELEGRAM_CONSENT_NOTICE_VERSION,
         source_message_id: int | None = None,
     ) -> int:
-        self._validate_owner_scope(
+        self._validate_private_scope(
             actor_user_id=actor_user_id,
             telegram_user_id=telegram_user_id,
             chat_id=chat_id,
@@ -87,6 +91,8 @@ class TelegramProviderConsentRepository:
         provider_id = _provider_id(provider_id)
         policy_version = _version(policy_version, name="policy_version")
         notice_version = _version(notice_version, name="notice_version")
+        local_policy_version = _version(local_policy_version, name="local_policy_version")
+        local_notice_version = _version(local_notice_version, name="local_notice_version")
         if source_message_id is not None and (
             not isinstance(source_message_id, int)
             or isinstance(source_message_id, bool)
@@ -104,8 +110,8 @@ class TelegramProviderConsentRepository:
                 (
                     telegram_user_id,
                     chat_id,
-                    TELEGRAM_CONSENT_POLICY_VERSION,
-                    TELEGRAM_CONSENT_NOTICE_VERSION,
+                    local_policy_version,
+                    local_notice_version,
                 ),
             )
             local_consent = await cursor.fetchone()
@@ -170,23 +176,31 @@ class TelegramProviderConsentRepository:
         telegram_user_id: int,
         chat_id: int,
         chat_type: str,
-        provider_id: str,
+        provider_id: str | None = None,
     ) -> bool:
-        self._validate_owner_scope(
+        self._validate_private_scope(
             actor_user_id=actor_user_id,
             telegram_user_id=telegram_user_id,
             chat_id=chat_id,
             chat_type=chat_type,
         )
-        provider_id = _provider_id(provider_id)
+        provider_id = _provider_id(provider_id) if provider_id is not None else None
         async with self.database.connection() as db:
             await db.execute("BEGIN IMMEDIATE")
-            cursor = await db.execute(
-                "UPDATE telegram_provider_consents SET status = 'revoked', revoked_at = ? "
-                "WHERE telegram_user_id = ? AND chat_id = ? AND chat_type = ? "
-                "AND provider_id = ? AND status = 'active'",
-                (utc_now(), telegram_user_id, chat_id, chat_type, provider_id),
-            )
+            if provider_id is None:
+                cursor = await db.execute(
+                    "UPDATE telegram_provider_consents SET status = 'revoked', revoked_at = ? "
+                    "WHERE telegram_user_id = ? AND chat_id = ? AND chat_type = ? "
+                    "AND status = 'active'",
+                    (utc_now(), telegram_user_id, chat_id, chat_type),
+                )
+            else:
+                cursor = await db.execute(
+                    "UPDATE telegram_provider_consents SET status = 'revoked', revoked_at = ? "
+                    "WHERE telegram_user_id = ? AND chat_id = ? AND chat_type = ? "
+                    "AND provider_id = ? AND status = 'active'",
+                    (utc_now(), telegram_user_id, chat_id, chat_type, provider_id),
+                )
             await db.commit()
             return cursor.rowcount > 0
 
@@ -199,6 +213,8 @@ class TelegramProviderConsentRepository:
         provider_id: str,
         policy_version: str = TELEGRAM_PROVIDER_CONSENT_POLICY_VERSION,
         notice_version: str = TELEGRAM_PROVIDER_CONSENT_NOTICE_VERSION,
+        local_policy_version: str = TELEGRAM_CONSENT_POLICY_VERSION,
+        local_notice_version: str = TELEGRAM_CONSENT_NOTICE_VERSION,
     ) -> bool:
         if (
             chat_type == "private"
@@ -214,6 +230,8 @@ class TelegramProviderConsentRepository:
         provider_id = _provider_id(provider_id)
         policy_version = _version(policy_version, name="policy_version")
         notice_version = _version(notice_version, name="notice_version")
+        local_policy_version = _version(local_policy_version, name="local_policy_version")
+        local_notice_version = _version(local_notice_version, name="local_notice_version")
         async with self.database.connection() as db:
             cursor = await db.execute(
                 "SELECT 1 FROM telegram_provider_consents AS external "
@@ -231,8 +249,8 @@ class TelegramProviderConsentRepository:
                     provider_id,
                     policy_version,
                     notice_version,
-                    TELEGRAM_CONSENT_POLICY_VERSION,
-                    TELEGRAM_CONSENT_NOTICE_VERSION,
+                    local_policy_version,
+                    local_notice_version,
                 ),
             )
             return await cursor.fetchone() is not None

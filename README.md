@@ -18,7 +18,7 @@ Yue is a Python application built around a local conversation and memory layer. 
 | Inference providers | Implemented | Deterministic local mock, Google Gemini Developer API, and an OpenRouter adapter. No automatic provider fallback is configured. |
 | Telegram connection | Implemented for restricted pilots | Telethon/MTProto user account, paired owner, plus optional owner-selected guest DMs and groups. This is not a Bot API integration. |
 | Owner-private Telegram consent | Implemented | Separate, versioned local-storage and external-AI grants. |
-| Selected guest DMs | Experimental / opt-in | Only positive user IDs explicitly allowlisted by the owner; each DM requires local-storage and external-AI consent. |
+| Selected guest DMs | Experimental / opt-in | Only positive user IDs explicitly allowlisted by the owner; local Mock is the default, with separate guest-only Gemini and third-party egress switches plus per-guest consent. |
 | Selected groups | Experimental / opt-in | Only negative group IDs allowlisted by the owner; an administrator must approve the group and each participant must opt in for that group. |
 | Local terminal image analysis | Available behind explicit action and privacy checks | Requires an image-capable provider. Selected images may leave the device if the provider gate permits the request. Telegram image handling is not enabled. |
 | Linux migration and service assets | Experimental / readiness work | Encrypted migration-bundle and systemd assets exist; a production deployment and recovery process still need owner-side validation. |
@@ -68,7 +68,7 @@ Group pilot commands: `/yue-privacy`, `/yue-approve`, `/yue-status`, `/yue-revok
 
 ### Selected guest DMs
 
-The owner may separately allowlist positive Telegram user IDs with `TELEGRAM_ALLOWED_DM_USER_IDS`. Each guest DM uses its own `/start` or `/privacy`, `/consent`, `/ai-privacy`, `/ai-consent`, `/ai-stop`, and `/stop` flow. A group allowlist does not authorize a private DM, and a guest-DM allowlist does not authorize a group. Unknown users are ignored before their message text is inspected.
+The owner may separately allowlist positive Telegram user IDs with `TELEGRAM_ALLOWED_DM_USER_IDS`. Each guest DM uses its own `/start` or `/privacy`, `/consent`, `/ai-privacy`, `/ai-consent`, `/ai-stop`, and `/stop` flow. Guest DMs have a separate provider instance and `ConversationService`, isolated from the owner's private chat and from group inference. The default is a deterministic local Mock adapter; `/consent` permits local processing in that mode and no external service receives content. External Gemini processing requires both `TELEGRAM_GUEST_DM_AI_ENABLED=true` and `TELEGRAM_GUEST_DM_THIRD_PARTY_EGRESS_ENABLED=true`, plus that guest's separate `/ai-privacy` and `/ai-consent`. This route is only for an eligible professional/business use case, not consumer use, and the API client must not be directed toward or likely to be accessed by under-18s; Yue does not verify ages. The guest-only egress override does not widen owner-private or group egress. A group allowlist does not authorize a private DM, and a guest-DM allowlist does not authorize a group. Unknown users are ignored before their message text is inspected.
 
 ## Architecture
 

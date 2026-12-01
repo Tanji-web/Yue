@@ -51,7 +51,7 @@ def _approved_test_provider_settings() -> dict[str, object]:
         "outbound_retention_days": 0,
         "outbound_retention_verified": True,
         "outbound_max_retention_days": 0,
-        "outbound_allowed_classifications": "personal,third_party",
+        "outbound_allowed_classifications": "personal",
     }
 
 
@@ -209,6 +209,8 @@ async def test_visual_memory_is_retrieved_for_short_referential_follow_up(servic
 
 async def test_guest_dm_uses_shared_personality_and_never_receives_owner_memories(service) -> None:
     app, db = service
+    app.settings.telegram_guest_dm_ai_enabled = True
+    app.settings.telegram_guest_dm_third_party_egress_enabled = True
     await db.add_memory(
         category="visual",
         confidence=0.95,
@@ -228,7 +230,7 @@ async def test_guest_dm_uses_shared_personality_and_never_receives_owner_memorie
             data_classification,
             third_party_context_consent=False,
         ):
-            assert data_classification.value == "third_party"
+            assert data_classification.value == "guest_dm_third_party"
             assert third_party_context_consent
             assert "Yue — shared core personality and character profile" in system_instruction
             assert "strong-willed" in system_instruction

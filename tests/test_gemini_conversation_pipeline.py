@@ -11,7 +11,7 @@ from app.config import Settings
 from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
 from app.database.connection import Database, TelegramMessageOrigin
-from app.inference.gemini import GeminiAdapter
+from app.inference.gemini import GeminiAdapter, OutboundDataBlocked
 from app.inference.privacy import DataClassification, provider_profile_from_settings
 from tests.helpers import TEST_PERSONALITY_PATH, FakeVault
 
@@ -50,7 +50,7 @@ def _test_only_provider_settings() -> dict[str, object]:
         "outbound_max_retention_days": 0,
         "outbound_retention_mode": "limited_unspecified",
         "outbound_retention_uncertainty_accepted": True,
-        "outbound_allowed_classifications": "personal,third_party",
+        "outbound_allowed_classifications": "personal",
     }
 
 
@@ -124,6 +124,8 @@ async def test_synthetic_guest_turn_flows_through_service_and_gemini_adapter(
     conversation_pipeline,
 ) -> None:
     service, database, models, fake_client, settings, client_construction = conversation_pipeline
+    settings.telegram_guest_dm_ai_enabled = True
+    settings.telegram_guest_dm_third_party_egress_enabled = True
 
     # This is a synthetic consent input for this test only. It is not a Telegram
     # consent record, and the mocked SDK client makes external transmission impossible.
@@ -149,7 +151,10 @@ async def test_synthetic_guest_turn_flows_through_service_and_gemini_adapter(
     assert config.temperature == settings.gemini_temperature
     assert config.max_output_tokens == settings.gemini_max_output_tokens
 
-    assert DataClassification.THIRD_PARTY in (
+    assert DataClassification.THIRD_PARTY not in (
+        service._provider_privacy_profile.allowed_classifications
+    )
+    assert DataClassification.GUEST_DM_THIRD_PARTY not in (
         service._provider_privacy_profile.allowed_classifications
     )
     assert DataClassification.PERSONAL in (
@@ -380,4 +385,56 @@ async def test_group_only_egress_override_does_not_enable_guest_dm_egress(
     )
     assert "haven't sent its content" in guest_reply
     assert len(models.requests) == 1
+    assert len(client_construction) == 1
+
+
+async def test_guest_dm_only_egress_override_does_not_enable_group_egress(
+    conversation_pipeline,
+) -> None:
+    service, database, models, fake_client, settings, client_construction = conversation_pipeline
+    settings.telegram_guest_dm_ai_enabled = True
+    settings.telegram_guest_dm_third_party_egress_enabled = True
+    settings.telegram_group_ai_enabled = True
+    settings.telegram_group_third_party_egress_enabled = False
+    settings.outbound_allowed_classifications = "public,personal"
+    service._provider_privacy_profile = provider_profile_from_settings(settings)
+    service.inference.set_privacy_profile(service._provider_privacy_profile)
+
+    guest_reply = await service.respond(
+        _SYNTHETIC_PROMPT,
+        conversation_key="guest:synthetic-guest-egress-test",
+        audience=ConversationAudience.GUEST_DM,
+        third_party_context_consent=True,
+    )
+    assert guest_reply == _SYNTHETIC_RESPONSE
+    assert len(models.requests) == 1
+
+    group_reply = await service.respond(
+        _SYNTHETIC_PROMPT,
+        conversation_key="group:synthetic-group-egress-test",
+        audience=ConversationAudience.GROUP,
+        third_party_context_consent=True,
+    )
+    assert "haven't sent its content" in group_reply
+    assert len(models.requests) == 1
+    assert len(client_construction) == 1
+
+
+async def test_guest_only_egress_switch_cannot_enable_generic_third_party_at_adapter(
+    conversation_pipeline,
+) -> None:
+    service, database, models, fake_client, settings, client_construction = conversation_pipeline
+    settings.telegram_guest_dm_ai_enabled = True
+    settings.telegram_guest_dm_third_party_egress_enabled = True
+
+    with pytest.raises(OutboundDataBlocked):
+        await service.inference.generate(
+            system_instruction="Synthetic adapter boundary test.",
+            transcript="Synthetic generic third-party content.",
+            max_output_tokens=32,
+            data_classification=DataClassification.THIRD_PARTY,
+            third_party_context_consent=True,
+        )
+
+    assert models.requests == []
     assert len(client_construction) == 1
