@@ -762,6 +762,7 @@ def test_group_requires_owner_allowlist_admin_approval_and_individual_opt_in(tmp
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -786,7 +787,7 @@ def test_group_requires_owner_allowlist_admin_approval_and_individual_opt_in(tmp
     assert events[7].replies == []
     assert len(group_provider.calls) == 2
     assert all(
-        call["data_classification"] is DataClassification.THIRD_PARTY
+        call["data_classification"] is DataClassification.GROUP_THIRD_PARTY
         and call["third_party_context_consent"] is True
         for call in group_provider.calls
     )
@@ -870,6 +871,7 @@ def test_group_participant_withdrawal_deletes_entire_group_context(tmp_path) -> 
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -953,6 +955,7 @@ def test_non_opted_in_group_member_cannot_clear_shared_transcript(tmp_path) -> N
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -1028,6 +1031,7 @@ def test_group_admin_revocation_clears_context_and_replies(tmp_path) -> None:
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -1136,6 +1140,7 @@ def test_failed_group_withdrawal_cleanup_pauses_other_participants(tmp_path, mon
         tmp_path,
         telegram_allowed_group_ids=str(group_id),
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         outbound_allowed_classifications="public,personal,third_party",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
@@ -1421,6 +1426,7 @@ def test_group_gemini_uses_separate_provider_after_fresh_approval_and_opt_in(tmp
         telegram_allowed_group_ids=str(group_id),
         telegram_group_local_validation=False,
         telegram_group_ai_enabled=True,
+        telegram_group_third_party_egress_enabled=True,
         telegram_group_provider="google_gemini",
         outbound_allowed_classifications="public,personal,third_party",
     )
@@ -1471,7 +1477,7 @@ def test_group_gemini_uses_separate_provider_after_fresh_approval_and_opt_in(tmp
     assert "opt-in is active for this group" in events[5].replies[0]
     assert "Synthetic Gemini group response" in events[6].replies[0]
     assert len(group_provider.calls) == 1
-    assert group_provider.calls[0]["data_classification"] is DataClassification.THIRD_PARTY
+    assert group_provider.calls[0]["data_classification"] is DataClassification.GROUP_THIRD_PARTY
     assert group_provider.calls[0]["third_party_context_consent"] is True
 
 

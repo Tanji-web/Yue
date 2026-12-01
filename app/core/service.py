@@ -10,8 +10,10 @@ from app.core.persona import ConversationAudience, load_personality
 from app.database.connection import Database, TelegramMessageOrigin
 from app.inference.base import InferenceProvider, ProviderRequestError
 from app.inference.privacy import (
+    DataClassification,
     classify_message_data,
     evaluate_data_egress,
+    evaluate_group_third_party_egress,
     provider_profile_from_settings,
 )
 
@@ -192,17 +194,31 @@ class ConversationService:
                 text=outbound_content,
             )
             provider_id = getattr(self.inference, "provider_id", "")
-            decision = evaluate_data_egress(
-                profile=self._provider_privacy_profile,
-                actual_provider_id=provider_id,
-                actual_provider_boundary=getattr(self.inference, "data_boundary", "unknown"),
-                classification=classification,
-                third_party_context_consent=(
-                    third_party_context_consent
-                    and selected_audience
-                    in {ConversationAudience.GUEST_DM, ConversationAudience.GROUP}
-                ),
-            )
+            actual_boundary = getattr(self.inference, "data_boundary", "unknown")
+            if (
+                selected_audience is ConversationAudience.GROUP
+                and classification is DataClassification.GROUP_THIRD_PARTY
+                and actual_boundary == "external"
+            ):
+                decision = evaluate_group_third_party_egress(
+                    self.settings,
+                    actual_provider_id=provider_id,
+                    actual_provider_boundary=actual_boundary,
+                    third_party_context_consent=third_party_context_consent,
+                    profile=self._provider_privacy_profile,
+                )
+            else:
+                decision = evaluate_data_egress(
+                    profile=self._provider_privacy_profile,
+                    actual_provider_id=provider_id,
+                    actual_provider_boundary=actual_boundary,
+                    classification=classification,
+                    third_party_context_consent=(
+                        third_party_context_consent
+                        and selected_audience
+                        in {ConversationAudience.GUEST_DM, ConversationAudience.GROUP}
+                    ),
+                )
             if not decision.allowed:
                 # Keep the received message locally, but do not send it to the
                 # provider. Persist the explanation so a restart does not erase it.

@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     # a separate local Mock adapter; external group AI requires an explicit second switch.
     telegram_group_local_validation: bool = False
     telegram_group_ai_enabled: bool = False
+    # Separate, group-only opt-in for third-party content egress. This does not
+    # widen the global owner/guest-DM provider classification allowlist.
+    telegram_group_third_party_egress_enabled: bool = False
     telegram_group_provider: str = "google_gemini"
     telegram_session_path: Path | None = None
 
@@ -114,6 +117,10 @@ class Settings(BaseSettings):
         if self.telegram_group_ai_enabled and self.telegram_group_provider != "google_gemini":
             raise ValueError(
                 "TELEGRAM_GROUP_PROVIDER must be google_gemini when group AI is enabled"
+            )
+        if self.telegram_group_third_party_egress_enabled and not self.telegram_group_ai_enabled:
+            raise ValueError(
+                "TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED requires TELEGRAM_GROUP_AI_ENABLED=true"
             )
         return self
 

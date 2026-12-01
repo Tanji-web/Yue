@@ -40,23 +40,45 @@ For a future eligible professional/business group, the explicit configuration is
 ```dotenv
 TELEGRAM_GROUP_LOCAL_VALIDATION=false
 TELEGRAM_GROUP_AI_ENABLED=true
+TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED=true
 TELEGRAM_GROUP_PROVIDER=google_gemini
 ```
 
 The owner-private provider remains separately configured. The group gets its own Gemini adapter
 and ConversationService instance using the configured Gemini model and credential, with no
-automatic provider fallback. A missing key or provider
-initialization failure stops startup rather than falling back to Mock or another provider. The
-existing provider privacy profile must match `google_gemini`, Paid tier, external boundary, and
-must permit `third_party` classification. The runtime rechecks that profile before every group
-request, and the Gemini adapter independently checks it before network transport.
+automatic provider fallback. A missing key or provider initialization failure stops startup
+rather than falling back to Mock or another provider. The provider privacy profile must match
+`google_gemini`, Paid tier, external boundary, and pass its reviewed use-case, age/audience,
+training, human-review and retention checks. The separate
+`TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED` switch must also be enabled for the distinct
+`group_third_party` classification. That switch adds the group-only classification to a copy of
+the provider profile only within the Telegram group path; it does not change
+`OUTBOUND_ALLOWED_CLASSIFICATIONS` or enable third-party egress in owner-private or guest-DM
+paths. It defaults to `false` and requires `TELEGRAM_GROUP_AI_ENABLED=true`. The group handler,
+ConversationService and Gemini adapter independently recheck the appropriate gates before
+network transport. Exact-scope opt-in by every participant whose messages may appear in the
+bounded transcript remains mandatory.
 
 ## Required gates
 
 1. The group ID must be explicitly listed in `TELEGRAM_ALLOWED_GROUP_IDS` (negative Telegram ID). Empty configuration means no group handler is registered.
 2. A real Telegram group owner/administrator must send `/yue-approve` in that allowlisted group. The command verifies admin status through Telegram and records the approving admin ID.
 3. Each participant whose directed messages may be processed must read `/yue-privacy` and send `/yue-enable`. The opt-in is saved by `(Owner_ID, Group_ID, User_ID)` and is valid only for that group, policy version, notice version, and configured provider.
-4. For external processing, explicitly set `TELEGRAM_GROUP_AI_ENABLED=true` with `TELEGRAM_GROUP_PROVIDER=google_gemini`; the reviewed Paid-tier policy must permit `third_party` classification. Group AI is a separate opt-in and defaults off. The Gemini API Additional Terms (effective March 23, 2026) require the developer to be 18 or older, prohibit API clients directed towards or likely to be accessed by under-18s, and restrict use to professional or business purposes rather than consumer use. Do not enable external processing for a group or guest audience that includes minors, is likely to include minors, or whose eligibility/use case is uncertain. Yue does not collect or verify ages. The owner must not set the audience eligibility attestation unless it has been verified for the intended group/DM audience. Otherwise the group remains blocked.
+4. For external group processing, explicitly set `TELEGRAM_GROUP_AI_ENABLED=true`,
+   `TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED=true`, and
+   `TELEGRAM_GROUP_PROVIDER=google_gemini`. The third-party override applies only to group
+   inference and does not widen the global owner/guest-DM allowlist. Group AI and group egress
+   are both disabled by default. The Gemini API Additional Terms (effective March 23, 2026)
+   require the developer to be 18 or older, prohibit API clients directed towards or likely to
+   be accessed by under-18s, and restrict use to professional or business purposes rather than
+   consumer use. Google API Terms also require the developer to have the necessary rights,
+   including necessary rights from end users, before submitting content. Ensure the group notice
+   and individual consent accurately disclose Google processing, and confirm you have authority
+   to submit the group's content for this purpose. Do not enable external processing for a group
+   that includes minors, is likely to include minors, or whose eligibility/use case is uncertain.
+   Yue does not collect or verify ages. The owner must not set the audience eligibility attestation
+   unless it has been verified for the intended group audience. Otherwise the group remains
+   blocked.
 
 ## Suggested group description for local-only validation
 

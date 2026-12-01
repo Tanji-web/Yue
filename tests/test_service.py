@@ -257,6 +257,8 @@ async def test_guest_dm_uses_shared_personality_and_never_receives_owner_memorie
 
 async def test_group_uses_shared_personality_and_never_receives_owner_memories(service) -> None:
     app, db = service
+    app.settings.telegram_group_ai_enabled = True
+    app.settings.telegram_group_third_party_egress_enabled = True
     await db.add_memory(
         category="preference",
         content="Tanjiro prefers private theatrical narration from Yue.",
@@ -275,7 +277,7 @@ async def test_group_uses_shared_personality_and_never_receives_owner_memories(s
             data_classification,
             third_party_context_consent=False,
         ):
-            assert data_classification.value == "third_party"
+            assert data_classification.value == "group_third_party"
             assert third_party_context_consent
             assert "Yue — shared core personality and character profile" in system_instruction
             assert "strong-willed" in system_instruction

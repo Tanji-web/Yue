@@ -13,6 +13,7 @@ from app.inference.privacy import (
     DataClassification,
     DataEgressDecision,
     evaluate_data_egress,
+    evaluate_group_third_party_egress,
     provider_profile_from_settings,
 )
 from app.telegram.access import evaluate_telegram_access
@@ -97,7 +98,7 @@ def _third_party_egress_decision(
             profile=provider_profile_from_settings(settings),
             actual_provider_id=actual_provider_id,
             actual_provider_boundary=actual_boundary,
-            classification=DataClassification.THIRD_PARTY,
+            classification=DataClassification.GROUP_THIRD_PARTY,
             third_party_context_consent=True,
         )
     if actual_provider_id != "google_gemini" or actual_boundary != "external":
@@ -106,13 +107,12 @@ def _third_party_egress_decision(
             "The selected group pilot provider is not an approved local Mock or disclosed "
             "external Google Gemini Paid API. No content was sent to an external provider.",
             actual_provider_id or "unknown",
-            DataClassification.THIRD_PARTY,
+            DataClassification.GROUP_THIRD_PARTY,
         )
-    return evaluate_data_egress(
-        profile=provider_profile_from_settings(settings),
+    return evaluate_group_third_party_egress(
+        settings,
         actual_provider_id=actual_provider_id,
         actual_provider_boundary=actual_boundary,
-        classification=DataClassification.THIRD_PARTY,
         third_party_context_consent=True,
     )
 

@@ -9,10 +9,12 @@ Copy the files in this patch over the matching paths in your project. Do not rep
 
 ## Configuration
 
-The current safe default is:
+The current safe default is local Mock. Group Gemini and group-only third-party egress both
+remain disabled by default:
 
 ```dotenv
 TELEGRAM_GROUP_AI_ENABLED=false
+TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED=false
 TELEGRAM_GROUP_PROVIDER=google_gemini
 ```
 
@@ -26,8 +28,15 @@ settings would be:
 ```dotenv
 TELEGRAM_GROUP_LOCAL_VALIDATION=false
 TELEGRAM_GROUP_AI_ENABLED=true
+TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED=true
 TELEGRAM_GROUP_PROVIDER=google_gemini
 ```
+
+The group-only switch allows the `group_third_party` classification only in the Telegram group
+runtime. It does not change the global `OUTBOUND_ALLOWED_CLASSIFICATIONS` or enable guest-DM
+third-party egress. It must be enabled only after the paid-provider terms, professional/business
+purpose, audience eligibility, necessary end-user rights, group notice, and exact-scope participant
+consents have been reviewed. It is an operator control, not a legal-compliance certification.
 
 Do not enable those values for the current personal test group. The Gemini API Additional Terms
 limit usage to professional or business purposes and prohibit API clients directed to or likely
