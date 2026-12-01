@@ -87,3 +87,23 @@ def test_response_pacing_maximum_must_not_be_below_minimum() -> None:
             response_pacing_min_seconds=2.0,
             response_pacing_max_seconds=1.0,
         )
+
+
+def test_group_ai_is_disabled_by_default_and_provider_is_explicit() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.telegram_group_ai_enabled is False
+    assert settings.telegram_group_provider == "google_gemini"
+
+
+def test_group_ai_cannot_be_enabled_while_local_validation_is_enabled() -> None:
+    with pytest.raises(ValueError, match="cannot both be true"):
+        Settings(
+            _env_file=None,
+            telegram_group_ai_enabled=True,
+            telegram_group_local_validation=True,
+        )
+
+
+def test_group_provider_is_restricted_to_supported_external_adapter() -> None:
+    with pytest.raises(ValueError, match="currently supports only google_gemini"):
+        Settings(_env_file=None, telegram_group_provider="openrouter")

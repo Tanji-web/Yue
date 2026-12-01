@@ -736,12 +736,14 @@ async def run_private_owner_listener(
         if any(group_id >= 0 for group_id in allowed_group_ids):
             raise ValueError("TELEGRAM_ALLOWED_GROUP_IDS must contain negative group IDs only")
         if allowed_group_ids:
-            group_settings = settings
-            group_provider_for_handler = provider
-            group_service_for_handler = service
-            if settings.telegram_group_local_validation:
-                # Keep the owner's configured provider and service untouched. The selected
-                # group gets a separate zero-network Mock adapter and a matching local profile.
+            # Group inference always has its own provider instance and service. In particular,
+            # disabling local validation must never implicitly expose group content to the
+            # owner's private-chat provider. External group AI needs its separate explicit flag.
+            if settings.telegram_group_ai_enabled:
+                group_settings = settings.model_copy(
+                    update={"inference_provider": settings.telegram_group_provider}
+                )
+            else:
                 group_settings = settings.model_copy(
                     update={
                         "inference_provider": "mock",
@@ -750,13 +752,25 @@ async def run_private_owner_listener(
                         "outbound_provider_boundary": "local",
                     }
                 )
-                group_provider = create_provider(group_settings, credential_store=store)
-                group_provider_for_handler = group_provider
-                group_service_for_handler = ConversationService(
-                    settings=group_settings,
-                    database=database,
-                    inference=group_provider,
+            group_provider = create_provider(group_settings, credential_store=store)
+            expected_group_provider = (
+                settings.telegram_group_provider if settings.telegram_group_ai_enabled else "mock"
+            )
+            expected_group_boundary = "external" if settings.telegram_group_ai_enabled else "local"
+            if (
+                getattr(group_provider, "provider_id", None) != expected_group_provider
+                or getattr(group_provider, "data_boundary", None) != expected_group_boundary
+            ):
+                raise RuntimeError(
+                    "The group provider did not match the explicitly selected mode. "
+                    "Yue will not fall back to another provider."
                 )
+            group_provider_for_handler = group_provider
+            group_service_for_handler = ConversationService(
+                settings=group_settings,
+                database=database,
+                inference=group_provider,
+            )
             group_handler = TelegramGroupHandler(
                 settings=group_settings,
                 owner_id=owner_id,
