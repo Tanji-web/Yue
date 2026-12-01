@@ -27,6 +27,7 @@ from app.inference.privacy import (
     DataClassification,
     evaluate_data_egress,
     evaluate_group_third_party_egress,
+    evaluate_guest_dm_third_party_egress,
     format_privacy_status,
     provider_profile_from_settings,
 )
@@ -182,7 +183,18 @@ def _provider_status() -> None:
         )
     group_provider = provider_descriptor(settings.telegram_group_provider)
     print()
-    print(f"Telegram group provider: {group_provider.display_name} ({group_provider.provider_id})")
+    print(
+        f"Configured Telegram group external provider: {group_provider.display_name} "
+        f"({group_provider.provider_id})"
+    )
+    print(
+        "Effective Telegram group inference: "
+        + (
+            f"{group_provider.display_name} (external)"
+            if settings.telegram_group_ai_enabled
+            else "local deterministic Mock (group AI disabled)"
+        )
+    )
     group_ai_state = "enabled" if settings.telegram_group_ai_enabled else "disabled"
     print(f"Telegram group AI switch: {group_ai_state}")
     print(
@@ -205,6 +217,43 @@ def _provider_status() -> None:
             "This group-only decision does not widen the global owner-private or guest-DM "
             "third-party allowlist."
         )
+    guest_provider = provider_descriptor(settings.telegram_guest_dm_provider)
+    print()
+    print(
+        f"Configured Telegram guest-DM external provider: {guest_provider.display_name} "
+        f"({guest_provider.provider_id})"
+    )
+    print(
+        "Effective Telegram guest-DM inference: "
+        + (
+            f"{guest_provider.display_name} (external)"
+            if settings.telegram_guest_dm_ai_enabled
+            else "local deterministic Mock (guest-DM AI disabled)"
+        )
+    )
+    print(
+        "Telegram guest-DM AI switch: "
+        f"{'enabled' if settings.telegram_guest_dm_ai_enabled else 'disabled'}"
+    )
+    print(
+        "Telegram guest-DM-only third-party egress switch: "
+        f"{'enabled' if settings.telegram_guest_dm_third_party_egress_enabled else 'disabled'}"
+    )
+    guest_decision = evaluate_guest_dm_third_party_egress(
+        settings,
+        actual_provider_id=guest_provider.provider_id,
+        actual_provider_boundary=guest_provider.data_boundary,
+        third_party_context_consent=True,
+    )
+    guest_status = "AVAILABLE" if guest_decision.allowed else "BLOCKED"
+    print(
+        "Guest-DM-only third-party egress (assuming that guest's exact-scope consent): "
+        f"{guest_status} — {guest_decision.reason}"
+    )
+    print(
+        "This guest-DM-only decision does not widen the global owner-private or group "
+        "third-party allowlist."
+    )
     print("No automatic provider fallback is configured.")
     print("Change INFERENCE_PROVIDER in .env to select another registered provider.")
 
@@ -669,7 +718,16 @@ def _telegram_status() -> None:
     )
     print(
         "Selected guest DMs: "
-        f"{len(allowed_dm_ids)} allowlisted ID(s); individual local and AI consent required."
+        f"{len(allowed_dm_ids)} allowlisted ID(s); individual local consent required; "
+        "external-AI consent is required only when guest-DM AI is enabled."
+    )
+    print(
+        "Guest-DM inference: "
+        + (
+            "Google Gemini Paid API (explicitly enabled; separate guest egress and consent gates)"
+            if settings.telegram_guest_dm_ai_enabled
+            else "local Mock (default; external guest-DM AI disabled)"
+        )
     )
     print(
         "Selected groups: "

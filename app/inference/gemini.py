@@ -20,6 +20,7 @@ from app.inference.privacy import (
     contains_sensitive_markers,
     evaluate_data_egress,
     evaluate_group_third_party_egress,
+    evaluate_guest_dm_third_party_egress,
     provider_profile_from_settings,
 )
 
@@ -166,6 +167,14 @@ class GeminiAdapter:
             classification = DataClassification.SENSITIVE
         if classification is DataClassification.GROUP_THIRD_PARTY:
             decision = evaluate_group_third_party_egress(
+                self.settings,
+                actual_provider_id=self.provider_id,
+                actual_provider_boundary=self.data_boundary,
+                third_party_context_consent=third_party_context_consent,
+                profile=self.privacy_profile,
+            )
+        elif classification is DataClassification.GUEST_DM_THIRD_PARTY:
+            decision = evaluate_guest_dm_third_party_egress(
                 self.settings,
                 actual_provider_id=self.provider_id,
                 actual_provider_boundary=self.data_boundary,

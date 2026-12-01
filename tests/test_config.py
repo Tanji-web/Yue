@@ -117,3 +117,20 @@ def test_group_third_party_egress_is_disabled_by_default() -> None:
 def test_group_third_party_egress_requires_group_ai_switch() -> None:
     with pytest.raises(ValueError, match="requires TELEGRAM_GROUP_AI_ENABLED=true"):
         Settings(_env_file=None, telegram_group_third_party_egress_enabled=True)
+
+
+def test_guest_dm_ai_and_egress_are_disabled_by_default() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.telegram_guest_dm_ai_enabled is False
+    assert settings.telegram_guest_dm_third_party_egress_enabled is False
+    assert settings.telegram_guest_dm_provider == "google_gemini"
+
+
+def test_guest_dm_egress_requires_guest_ai_switch() -> None:
+    with pytest.raises(ValueError, match="requires TELEGRAM_GUEST_DM_AI_ENABLED=true"):
+        Settings(_env_file=None, telegram_guest_dm_third_party_egress_enabled=True)
+
+
+def test_guest_dm_provider_is_restricted_to_supported_external_adapter() -> None:
+    with pytest.raises(ValueError, match="currently supports only google_gemini"):
+        Settings(_env_file=None, telegram_guest_dm_provider="openrouter")

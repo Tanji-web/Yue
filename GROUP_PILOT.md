@@ -53,8 +53,8 @@ training, human-review and retention checks. The separate
 `TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED` switch must also be enabled for the distinct
 `group_third_party` classification. That switch adds the group-only classification to a copy of
 the provider profile only within the Telegram group path; it does not change
-`OUTBOUND_ALLOWED_CLASSIFICATIONS` or enable third-party egress in owner-private or guest-DM
-paths. It defaults to `false` and requires `TELEGRAM_GROUP_AI_ENABLED=true`. The group handler,
+`OUTBOUND_ALLOWED_CLASSIFICATIONS` or enable the separate guest-DM egress route. It defaults
+to `false` and requires `TELEGRAM_GROUP_AI_ENABLED=true`. The group handler,
 ConversationService and Gemini adapter independently recheck the appropriate gates before
 network transport. Exact-scope opt-in by every participant whose messages may appear in the
 bounded transcript remains mandatory.
@@ -121,7 +121,7 @@ A group transcript is stored under a group-scoped conversation key. Group messag
 
 ## Guest DMs are separate
 
-Guest DMs use the positive IDs in `TELEGRAM_ALLOWED_DM_USER_IDS`. They retain the private-DM `/consent` and `/ai-consent` steps. A group opt-in does not enable a DM; a DM grant does not enable a group.
+Guest DMs use the positive IDs in `TELEGRAM_ALLOWED_DM_USER_IDS`. They have a provider instance and conversation service separate from the owner-private and group paths. Guest processing defaults to a deterministic local Mock adapter and requires the guest's `/consent` for local storage and processing. External Gemini guest-DM processing requires both `TELEGRAM_GUEST_DM_AI_ENABLED=true` and `TELEGRAM_GUEST_DM_THIRD_PARTY_EGRESS_ENABLED=true`, a reviewed Paid-tier provider privacy profile, and the guest's separate `/ai-privacy` plus `/ai-consent` flow. This route is only for a verified professional/business use case, not consumer use; the Gemini API client must not be directed toward or likely to be accessed by under-18s. Yue does not verify ages. The guest-only egress override adds `guest_dm_third_party` only to a temporary guest-request profile; it does not widen the global `third_party` allowlist or group egress. `/ai-stop` stops future external processing while retaining local history; `/stop` revokes local and all provider consents and deletes only that guest's local conversation scope. A group opt-in does not enable a DM; a DM grant does not enable a group.
 
 ## Before enabling a real group
 

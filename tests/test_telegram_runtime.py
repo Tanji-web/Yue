@@ -262,28 +262,54 @@ def eligible_settings(tmp_path, **overrides) -> Settings:
     return settings
 
 
-def _listener(*, settings, events, store, database, provider=None, group_provider=None):
+def _listener(
+    *, settings, events, store, database, provider=None, guest_provider=None, group_provider=None
+):
     provider = provider or FakeGeminiProvider()
     clients: list[FakeClient] = []
+    created_guest_providers = []
+    created_guest_settings = []
     created_group_providers = []
     created_group_settings = []
     original_create_provider = runtime.create_provider
+    allowed_guest_ids = {
+        int(item.strip())
+        for item in settings.telegram_allowed_dm_user_ids.split(",")
+        if item.strip()
+    }
+    allowed_guest_ids.discard(settings.telegram_owner_user_id or 200)
+    has_guest_scope = bool(allowed_guest_ids)
+    has_group_scope = bool(settings.telegram_allowed_group_ids.strip())
 
     def client_factory(*args, **kwargs):
         client = FakeClient(*args, events_to_emit=events, **kwargs)
         clients.append(client)
         return client
 
-    def create_synthetic_group_provider(group_settings, *, credential_store):
-        created_group_settings.append(group_settings)
-        if settings.telegram_group_ai_enabled:
-            selected = group_provider or FakeGeminiProvider()
-        else:
-            selected = original_create_provider(group_settings, credential_store=credential_store)
-        created_group_providers.append(selected)
-        return selected
+    def create_synthetic_scope_provider(scope_settings, *, credential_store):
+        if has_guest_scope and not created_guest_providers:
+            created_guest_settings.append(scope_settings)
+            if settings.telegram_guest_dm_ai_enabled:
+                selected = guest_provider or FakeGeminiProvider()
+            else:
+                selected = original_create_provider(
+                    scope_settings, credential_store=credential_store
+                )
+            created_guest_providers.append(selected)
+            return selected
+        if has_group_scope and not created_group_providers:
+            created_group_settings.append(scope_settings)
+            if settings.telegram_group_ai_enabled:
+                selected = group_provider or FakeGeminiProvider()
+            else:
+                selected = original_create_provider(
+                    scope_settings, credential_store=credential_store
+                )
+            created_group_providers.append(selected)
+            return selected
+        return original_create_provider(scope_settings, credential_store=credential_store)
 
-    runtime.create_provider = create_synthetic_group_provider
+    runtime.create_provider = create_synthetic_scope_provider
 
     try:
         asyncio.run(
@@ -302,6 +328,10 @@ def _listener(*, settings, events, store, database, provider=None, group_provide
     clients[0].group_provider = created_group_providers[0] if created_group_providers else None
     clients[0].group_provider_settings = (
         created_group_settings[0] if created_group_settings else None
+    )
+    clients[0].guest_provider = created_guest_providers[0] if created_guest_providers else None
+    clients[0].guest_provider_settings = (
+        created_guest_settings[0] if created_guest_settings else None
     )
     return clients[0], provider
 
@@ -636,7 +666,7 @@ def test_private_message_without_local_consent_is_not_stored(tmp_path) -> None:
     assert asyncio.run(database.message_count()) == 0
 
 
-def test_allowlisted_guest_dm_requires_both_consents_and_uses_third_party_gate(tmp_path) -> None:
+def test_allowlisted_guest_dm_uses_separate_provider_and_guest_egress_gate(tmp_path) -> None:
     guest_id = 300
     events = [
         FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/start", message_id=201),
@@ -648,24 +678,32 @@ def test_allowlisted_guest_dm_requires_both_consents_and_uses_third_party_gate(t
     settings = eligible_settings(
         tmp_path,
         telegram_allowed_dm_user_ids=str(guest_id),
-        outbound_allowed_classifications="public,personal,third_party",
+        telegram_guest_dm_ai_enabled=True,
+        telegram_guest_dm_third_party_egress_enabled=True,
+        outbound_allowed_classifications="public,personal",
     )
     database = Database(settings.resolved_database_path(), FakeVault())
-    client, provider = _listener(
+    client, owner_provider = _listener(
         settings=settings,
         events=events,
         store=configured_store(owner_id=200),
         database=database,
     )
+    guest_provider = client.guest_provider
 
     assert client.disconnected
+    assert guest_provider is not None
+    assert guest_provider is not owner_provider
     assert "allowlisted" in events[0].replies[0]
     assert "Local-storage consent recorded" in events[1].replies[0]
     assert "Google Gemini" in events[2].replies[0]
     assert "Separate external-AI consent" in events[3].replies[0]
-    assert events[4].replies == [provider.response]
-    assert len(provider.calls) == 1
-    assert provider.calls[0]["data_classification"] is DataClassification.THIRD_PARTY
+    assert events[4].replies == [guest_provider.response]
+    assert len(guest_provider.calls) == 1
+    assert guest_provider.calls[0]["data_classification"] is DataClassification.GUEST_DM_THIRD_PARTY
+    assert guest_provider.calls[0]["third_party_context_consent"] is True
+    assert owner_provider.calls == []
+    assert guest_provider.closed is True
     assert asyncio.run(database.message_count()) == 2
 
     async def origins():
@@ -677,6 +715,87 @@ def test_allowlisted_guest_dm_requires_both_consents_and_uses_third_party_gate(t
             return [tuple(row) for row in await cursor.fetchall()]
 
     assert asyncio.run(origins()) == [(200, guest_id, guest_id, 205)]
+
+
+def test_guest_gemini_route_stays_blocked_when_guest_egress_switch_is_off(tmp_path) -> None:
+    guest_id = 302
+    events = [
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/start", message_id=221),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/consent", message_id=222),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-privacy", message_id=223),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-consent", message_id=224),
+        FakeEvent(
+            sender_id=guest_id,
+            chat_id=guest_id,
+            text="Do not send this externally",
+            message_id=225,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_dm_user_ids=str(guest_id),
+        telegram_guest_dm_ai_enabled=True,
+        telegram_guest_dm_third_party_egress_enabled=False,
+        outbound_allowed_classifications="public,personal",
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+    guest_provider = client.guest_provider
+
+    assert client.disconnected
+    assert guest_provider is not None
+    assert guest_provider.provider_id == "google_gemini"
+    assert "Paid API" in events[0].replies[0]
+    assert "professional or business purposes" in events[2].replies[0]
+    assert "guest-DM provider privacy configuration" in events[3].replies[0]
+    assert "separate /ai-consent step first" in events[4].replies[0]
+    assert guest_provider.calls == []
+    assert owner_provider.calls == []
+    assert guest_provider.closed is True
+    assert asyncio.run(database.message_count()) == 0
+
+
+def test_allowlisted_guest_dm_defaults_to_local_mock_without_external_consent(tmp_path) -> None:
+    guest_id = 301
+    events = [
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/start", message_id=211),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/consent", message_id=212),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-privacy", message_id=213),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/ai-consent", message_id=214),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="Hello Yue", message_id=215),
+        FakeEvent(sender_id=guest_id, chat_id=guest_id, text="/status", message_id=216),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_dm_user_ids=str(guest_id),
+        telegram_guest_dm_ai_enabled=False,
+        telegram_guest_dm_third_party_egress_enabled=False,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert client.guest_provider is not None
+    assert client.guest_provider.provider_id == "mock"
+    assert client.guest_provider.data_boundary == "local"
+    assert "local-only" in events[0].replies[0]
+    assert "Local-storage consent recorded" in events[1].replies[0]
+    assert "External AI processing is currently disabled" in events[2].replies[0]
+    assert "External AI processing is disabled" in events[3].replies[0]
+    assert "Local Mock test successful" in events[4].replies[0]
+    assert "Provider mode: local deterministic Mock" in events[5].replies[0]
+    assert owner_provider.calls == []
+    assert asyncio.run(database.message_count()) == 2
 
 
 def test_group_requires_owner_allowlist_admin_approval_and_individual_opt_in(tmp_path) -> None:

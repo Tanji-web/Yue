@@ -360,6 +360,7 @@ async def run_private_owner_listener(
     )
 
     provider: InferenceProvider | None = None
+    guest_provider: InferenceProvider | None = None
     group_provider: InferenceProvider | None = None
     local_consents: TelegramConsentRepository | None = None
     provider_consents: TelegramProviderConsentRepository | None = None
@@ -711,13 +712,50 @@ async def run_private_owner_listener(
         allowed_dm_user_ids = parse_id_list(settings.telegram_allowed_dm_user_ids)
         allowed_dm_user_ids.discard(owner_id)
         if allowed_dm_user_ids:
+            # Guest DMs always have a provider and service instance separate from the
+            # owner's private conversation. External guest AI requires its own two switches.
+            if settings.telegram_guest_dm_ai_enabled:
+                guest_settings = settings.model_copy(
+                    update={"inference_provider": settings.telegram_guest_dm_provider}
+                )
+            else:
+                guest_settings = settings.model_copy(
+                    update={
+                        "inference_provider": "mock",
+                        "outbound_provider_name": "mock",
+                        "outbound_provider_tier": "local",
+                        "outbound_provider_boundary": "local",
+                    }
+                )
+            guest_provider = create_provider(guest_settings, credential_store=store)
+            expected_guest_provider = (
+                settings.telegram_guest_dm_provider
+                if settings.telegram_guest_dm_ai_enabled
+                else "mock"
+            )
+            expected_guest_boundary = (
+                "external" if settings.telegram_guest_dm_ai_enabled else "local"
+            )
+            if (
+                getattr(guest_provider, "provider_id", None) != expected_guest_provider
+                or getattr(guest_provider, "data_boundary", None) != expected_guest_boundary
+            ):
+                raise RuntimeError(
+                    "The guest-DM provider did not match the explicitly selected mode. "
+                    "Yue will not fall back to another provider."
+                )
+            guest_service = ConversationService(
+                settings=guest_settings,
+                database=database,
+                inference=guest_provider,
+            )
             guest_handler = TelegramGuestDMHandler(
-                settings=settings,
+                settings=guest_settings,
                 owner_id=owner_id,
                 allowed_user_ids=allowed_dm_user_ids,
-                provider=provider,
+                provider=guest_provider,
                 database=database,
-                service=service,
+                service=guest_service,
                 local_consents=local_consents,
                 provider_consents=provider_consents,
                 privacy=privacy,
@@ -806,12 +844,23 @@ async def run_private_owner_listener(
             ):
                 await close_group_provider()
         finally:
-            close_provider = getattr(provider, "close", None) if provider is not None else None
+            close_guest_provider = (
+                getattr(guest_provider, "close", None) if guest_provider is not None else None
+            )
             try:
-                if callable(close_provider):
-                    await close_provider()
+                if (
+                    guest_provider is not None
+                    and guest_provider is not provider
+                    and callable(close_guest_provider)
+                ):
+                    await close_guest_provider()
             finally:
+                close_provider = getattr(provider, "close", None) if provider is not None else None
                 try:
-                    await client.disconnect()
+                    if callable(close_provider):
+                        await close_provider()
                 finally:
-                    _secure_session_file(session_file)
+                    try:
+                        await client.disconnect()
+                    finally:
+                        _secure_session_file(session_file)

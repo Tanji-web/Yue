@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     telegram_owner_user_id: int | None = None
     telegram_allowed_dm_user_ids: str = ""
     telegram_allowed_group_ids: str = ""
+    # Guest-DM inference is isolated from the owner's private provider and defaults
+    # to a deterministic local Mock. External guest-DM AI requires two explicit switches.
+    telegram_guest_dm_ai_enabled: bool = False
+    telegram_guest_dm_third_party_egress_enabled: bool = False
+    telegram_guest_dm_provider: str = "google_gemini"
     # Group inference is isolated from the owner's private provider. The safe default is
     # a separate local Mock adapter; external group AI requires an explicit second switch.
     telegram_group_local_validation: bool = False
@@ -123,6 +128,30 @@ class Settings(BaseSettings):
                 "TELEGRAM_GROUP_THIRD_PARTY_EGRESS_ENABLED requires TELEGRAM_GROUP_AI_ENABLED=true"
             )
         return self
+
+    @model_validator(mode="after")
+    def validate_guest_dm_provider_mode(self) -> Settings:
+        if (
+            self.telegram_guest_dm_third_party_egress_enabled
+            and not self.telegram_guest_dm_ai_enabled
+        ):
+            raise ValueError(
+                "TELEGRAM_GUEST_DM_THIRD_PARTY_EGRESS_ENABLED requires "
+                "TELEGRAM_GUEST_DM_AI_ENABLED=true"
+            )
+        if self.telegram_guest_dm_ai_enabled and self.telegram_guest_dm_provider != "google_gemini":
+            raise ValueError(
+                "TELEGRAM_GUEST_DM_PROVIDER must be google_gemini when guest-DM AI is enabled"
+            )
+        return self
+
+    @field_validator("telegram_guest_dm_provider")
+    @classmethod
+    def validate_telegram_guest_dm_provider(cls, value: str) -> str:
+        value = value.strip().casefold()
+        if value != "google_gemini":
+            raise ValueError("TELEGRAM_GUEST_DM_PROVIDER currently supports only google_gemini")
+        return value
 
     @field_validator("telegram_group_provider")
     @classmethod

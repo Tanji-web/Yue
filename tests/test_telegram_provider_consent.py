@@ -62,7 +62,7 @@ async def test_external_ai_consent_is_self_granted_and_affirmative(repository) -
         )
 
 
-async def test_external_ai_consent_is_restricted_to_owner_private_chat(repository) -> None:
+async def test_external_ai_consent_is_restricted_to_participant_private_chat(repository) -> None:
     with pytest.raises(ValueError):
         await repository.record_consent(
             actor_user_id=200,
@@ -235,3 +235,80 @@ async def test_revocation_is_provider_scoped_and_immediate(repository) -> None:
         chat_type="private",
         provider_id="google_gemini",
     )
+
+
+async def test_guest_provider_consent_uses_guest_notice_versions_and_all_provider_revoke(
+    tmp_path,
+) -> None:
+    database = Database(tmp_path / "guest-provider-consent.sqlite3", FakeVault())
+    await database.initialize()
+    local = TelegramConsentRepository(database)
+    guest_id = 300
+    await local.record_consent(
+        actor_user_id=guest_id,
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+        policy_version="guest-local-policy-1",
+        notice_version="guest-local-gemini-paid-1",
+        affirmative=True,
+    )
+    repository = TelegramProviderConsentRepository(database)
+    await repository.record_consent(
+        actor_user_id=guest_id,
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+        provider_id="google_gemini",
+        policy_version="guest-provider-policy-1",
+        notice_version="guest-gemini-paid-1",
+        local_policy_version="guest-local-policy-1",
+        local_notice_version="guest-local-gemini-paid-1",
+        affirmative=True,
+    )
+
+    assert await repository.has_active_consent(
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+        provider_id="google_gemini",
+        policy_version="guest-provider-policy-1",
+        notice_version="guest-gemini-paid-1",
+        local_policy_version="guest-local-policy-1",
+        local_notice_version="guest-local-gemini-paid-1",
+    )
+    assert not await repository.has_active_consent(
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+        provider_id="google_gemini",
+    )
+    await repository.record_consent(
+        actor_user_id=guest_id,
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+        provider_id="legacy-provider",
+        policy_version="guest-provider-policy-1",
+        notice_version="guest-gemini-paid-1",
+        local_policy_version="guest-local-policy-1",
+        local_notice_version="guest-local-gemini-paid-1",
+        affirmative=True,
+    )
+    assert await repository.revoke_consent(
+        actor_user_id=guest_id,
+        telegram_user_id=guest_id,
+        chat_id=guest_id,
+        chat_type="private",
+    )
+    for provider_id in ("google_gemini", "legacy-provider"):
+        assert not await repository.has_active_consent(
+            telegram_user_id=guest_id,
+            chat_id=guest_id,
+            chat_type="private",
+            provider_id=provider_id,
+            policy_version="guest-provider-policy-1",
+            notice_version="guest-gemini-paid-1",
+            local_policy_version="guest-local-policy-1",
+            local_notice_version="guest-local-gemini-paid-1",
+        )

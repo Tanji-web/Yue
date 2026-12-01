@@ -14,6 +14,7 @@ from app.inference.privacy import (
     classify_message_data,
     evaluate_data_egress,
     evaluate_group_third_party_egress,
+    evaluate_guest_dm_third_party_egress,
     provider_profile_from_settings,
 )
 
@@ -201,6 +202,18 @@ class ConversationService:
                 and actual_boundary == "external"
             ):
                 decision = evaluate_group_third_party_egress(
+                    self.settings,
+                    actual_provider_id=provider_id,
+                    actual_provider_boundary=actual_boundary,
+                    third_party_context_consent=third_party_context_consent,
+                    profile=self._provider_privacy_profile,
+                )
+            elif (
+                selected_audience is ConversationAudience.GUEST_DM
+                and classification is DataClassification.GUEST_DM_THIRD_PARTY
+                and actual_boundary == "external"
+            ):
+                decision = evaluate_guest_dm_third_party_egress(
                     self.settings,
                     actual_provider_id=provider_id,
                     actual_provider_boundary=actual_boundary,
