@@ -17,6 +17,7 @@ from app.inference.privacy import (
     provider_profile_from_settings,
 )
 from app.telegram.access import evaluate_telegram_access
+from app.telegram.access_admin import OWNER_ACCESS_COMMANDS
 from app.telegram.group_access import (
     TELEGRAM_GROUP_GEMINI_NOTICE_VERSION,
     TELEGRAM_GROUP_LOCAL_NOTICE_VERSION,
@@ -146,7 +147,7 @@ class TelegramGroupHandler:
         self.owner_id = owner_id
         self.yue_user_id = yue_user_id
         self.yue_username = yue_username
-        self.allowed_group_ids = set(allowed_group_ids)
+        self.allowed_group_ids = allowed_group_ids
         self.client = client
         self.provider = provider
         self.database = database
@@ -226,7 +227,12 @@ class TelegramGroupHandler:
             if not text:
                 return
             command = command_name(text, bot_username=self.yue_username)
+            owner_command = text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].casefold()
             chat_type = self._chat_type(event)
+            if sender_id == self.owner_id and owner_command in OWNER_ACCESS_COMMANDS:
+                # Owner administration commands are handled only in the paired owner's DM.
+                # Never store or forward them as group conversation content.
+                return
 
             if command == "/yue-privacy":
                 await event.reply(self._privacy_notice())

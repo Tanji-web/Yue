@@ -370,7 +370,7 @@ async def test_v1_database_is_migrated_additively_without_losing_messages(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_sources'"
         )
         memory_sources_table_exists = await cursor.fetchone() is not None
-    assert versions == [1, 5]
+    assert versions == [1, 5, 6]
     assert consent_table_exists
     assert memory_sources_table_exists
     async with database.connection() as db:

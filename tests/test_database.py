@@ -233,3 +233,26 @@ async def test_group_pilot_migration_purges_legacy_group_state_only(database: Da
         assert int((await cursor.fetchone())[0]) == 0
         cursor = await db.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 5")
         assert int((await cursor.fetchone())[0]) == 1
+
+
+async def test_v6_access_registry_migration_does_not_repeat_v5_group_cleanup(
+    database: Database,
+) -> None:
+    """An additive v6 migration must preserve group data after v5 was applied."""
+    await database.save_message(
+        conversation_key="group:telegram:-100300", role="user", content="synthetic group data"
+    )
+    async with database.connection() as db:
+        await db.execute("DELETE FROM schema_migrations WHERE version = 6")
+        await db.commit()
+
+    await database.initialize()
+
+    assert await database.recent_messages(conversation_key="group:telegram:-100300") == [
+        {"role": "user", "content": "synthetic group data"}
+    ]
+    async with database.connection() as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 5")
+        assert int((await cursor.fetchone())[0]) == 1
+        cursor = await db.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 6")
+        assert int((await cursor.fetchone())[0]) == 1
