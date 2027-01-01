@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.config import Settings, parse_id_list
+from app.config import Settings
 from app.core.persona import ConversationAudience
 from app.core.service import ConversationService
 from app.database.connection import Database, TelegramMessageOrigin
@@ -21,6 +21,13 @@ from app.inference.privacy import (
 from app.inference.registry import create_provider
 from app.security.vault import load_vault
 from app.telegram.access import evaluate_telegram_access
+from app.telegram.access_admin import (
+    ACCESS_HELP_TEXT,
+    access_list_text,
+    owner_command_argument,
+    owner_command_name,
+)
+from app.telegram.access_registry import TelegramAccessRepository
 from app.telegram.consent import (
     TELEGRAM_CONSENT_NOTICE_VERSION,
     TELEGRAM_CONSENT_POLICY_VERSION,
@@ -98,8 +105,9 @@ HELP_TEXT = (
     "separate external AI permission after reading the notice), /ai-stop (revoke external "
     "AI permission but retain local chat data), /stop (revoke both permissions and delete "
     "this chat's local conversation data), /help, /about and /status. Selected guest DMs and "
-    "owner-allowlisted groups use separate authorization and consent flows. Images, media, "
-    "voice, history backfill and proactive messages remain disabled."
+    "owner-allowlisted groups use separate authorization and consent flows. Use /yue-access "
+    "in the paired owner's private chat to manage guest and group IDs. Images, media, voice, "
+    "history backfill and proactive messages remain disabled."
 )
 
 ABOUT_TEXT = (
@@ -387,6 +395,7 @@ async def run_private_owner_listener(
             consents=local_consents,
             owner_user_id=owner_id,
         )
+        access_registry = TelegramAccessRepository(database)
 
         await client.start(
             phone=credentials.phone,
@@ -403,6 +412,206 @@ async def run_private_owner_listener(
         provider_notice_shown = False
         handled_message_ids: set[int] = set()
         provider_id = str(provider.provider_id)
+        access_snapshot = await access_registry.import_environment_once(
+            owner_id=owner_id,
+            allowed_dm_user_ids=settings.telegram_allowed_dm_user_ids,
+            allowed_group_ids=settings.telegram_allowed_group_ids,
+        )
+        # These same mutable sets are shared with the guest/group handlers. Owner
+        # commands mutate them after the SQLite transaction commits, making changes live.
+        allowed_dm_user_ids = access_snapshot.guest_user_ids
+        allowed_group_ids = access_snapshot.group_ids
+        guest_handler: TelegramGuestDMHandler | None = None
+        group_handler: TelegramGroupHandler | None = None
+        yue_username = getattr(me, "username", None)
+
+        async def handle_owner_access_command(event: Any, text: str) -> bool:
+            command = owner_command_name(text, bot_username=yue_username)
+            if not command:
+                return False
+            if command == "/yue-access":
+                dm_ids = await access_registry.list_ids(owner_id=owner_id, access_type="guest_dm")
+                group_ids = await access_registry.list_ids(owner_id=owner_id, access_type="group")
+                dm_count = len(dm_ids)
+                group_count = len(group_ids)
+                await event.reply(
+                    ACCESS_HELP_TEXT
+                    + f"\n\nCurrently active: {dm_count} guest DM(s), {group_count} group(s)."
+                )
+                return True
+            if command == "/yue-id":
+                await event.reply(f"Your Telegram private user/chat ID: {owner_id}")
+                return True
+            if command == "/yue-list-dm":
+                await event.reply(
+                    await access_list_text(
+                        access_registry, owner_id=owner_id, access_type="guest_dm"
+                    )
+                )
+                return True
+            if command == "/yue-list-groups":
+                await event.reply(
+                    await access_list_text(access_registry, owner_id=owner_id, access_type="group")
+                )
+                return True
+
+            add_commands = {"/yue-add-dm", "/yue-add-group"}
+            remove_commands = {"/yue-remove-dm", "/yue-remove-group"}
+            if command not in add_commands | remove_commands:
+                return False
+
+            access_type = "guest_dm" if command.endswith("-dm") else "group"
+            try:
+                target_id = owner_command_argument(text, command=command)
+                if access_type == "guest_dm" and target_id <= 0:
+                    raise ValueError("Guest DM user IDs must be positive.")
+                if access_type == "guest_dm" and target_id == owner_id:
+                    raise ValueError(
+                        "The paired owner is already authorized; do not add them as a guest."
+                    )
+                if access_type == "group" and target_id >= 0:
+                    raise ValueError("Group and supergroup IDs must be negative.")
+            except ValueError as exc:
+                usage = (
+                    "/yue-add-dm USER_ID"
+                    if command == "/yue-add-dm"
+                    else "/yue-remove-dm USER_ID"
+                    if command == "/yue-remove-dm"
+                    else "/yue-add-group GROUP_ID"
+                    if command == "/yue-add-group"
+                    else "/yue-remove-group GROUP_ID"
+                )
+                await event.reply(f"{exc}\nUsage: {usage}")
+                return True
+
+            if command in add_commands:
+                active_ids = allowed_dm_user_ids if access_type == "guest_dm" else allowed_group_ids
+                was_active = target_id in active_ids
+                if not was_active:
+                    scope = (
+                        f"guest:telegram:{target_id}"
+                        if access_type == "guest_dm"
+                        else f"group:telegram:{target_id}"
+                    )
+                    deletion = await privacy.erase_telegram_scope(scope)
+                    if not deletion.wal_checkpointed:
+                        await event.reply(
+                            "The ID remains blocked because SQLite could not confirm the "
+                            "conversation-deletion checkpoint. Retry this add command."
+                        )
+                        return True
+
+                added = await access_registry.add(
+                    owner_id=owner_id, access_type=access_type, target_id=target_id
+                )
+                if access_type == "guest_dm":
+                    allowed_dm_user_ids.add(target_id)
+                    if guest_handler is not None:
+                        guest_handler.local_notice_seen.discard(target_id)
+                        guest_handler.provider_notice_seen.discard(target_id)
+                    state = "added" if added else "already allowlisted"
+                    detail = (
+                        "Old local context was cleared when newly adding this ID. The guest must "
+                        "initiate this private chat and independently accept /privacy, /consent, "
+                        "/ai-privacy and /ai-consent."
+                        if added
+                        else (
+                            "The guest must still have active local-storage and Gemini consent "
+                            "for this exact private chat."
+                        )
+                    )
+                else:
+                    allowed_group_ids.add(target_id)
+                    if group_handler is not None:
+                        group_handler.notice_seen = {
+                            item for item in group_handler.notice_seen if item[0] != target_id
+                        }
+                    state = "added" if added else "already allowlisted"
+                    detail = (
+                        "This does not approve the group. Old local context and previous "
+                        "approval were cleared when newly adding this ID. A group administrator "
+                        "must review /yue-privacy and send "
+                        "/yue-approve; each participant must separately send /yue-enable."
+                        if added
+                        else (
+                            "This does not approve the group. A group administrator must review "
+                            "/yue-privacy and send /yue-approve; each participant must separately "
+                            "send /yue-enable."
+                        )
+                    )
+                await event.reply(f"Telegram {access_type} ID {target_id} {state}.\n{detail}")
+                return True
+
+            # Commit the revocation metadata first. Telethon's sequential update processing
+            # prevents another incoming update from racing this command; after commit, the
+            # shared in-memory set is updated before transcript cleanup starts.
+            removed = await access_registry.remove(
+                owner_id=owner_id, access_type=access_type, target_id=target_id
+            )
+            if access_type == "guest_dm":
+                allowed_dm_user_ids.discard(target_id)
+            else:
+                allowed_group_ids.discard(target_id)
+            scope = (
+                f"guest:telegram:{target_id}"
+                if access_type == "guest_dm"
+                else f"group:telegram:{target_id}"
+            )
+            deletion = await privacy.erase_telegram_scope(scope)
+            if access_type == "guest_dm" and guest_handler is not None:
+                guest_handler.local_notice_seen.discard(target_id)
+                guest_handler.provider_notice_seen.discard(target_id)
+            if access_type == "group" and group_handler is not None:
+                group_handler.notice_seen = {
+                    item for item in group_handler.notice_seen if item[0] != target_id
+                }
+            checkpoint_note = (
+                " SQLite's WAL checkpoint is pending; the ID remains blocked. Repeat the "
+                "remove command to retry cleanup."
+                if not deletion.wal_checkpointed
+                else ""
+            )
+            count_note = (
+                f"Removed {deletion.messages_deleted} message(s) and "
+                f"{deletion.memories_deleted} derived memory record(s)."
+            )
+            await event.reply(
+                f"Telegram {access_type} ID {target_id} is now blocked. "
+                f"Active-list change: {'removed' if removed else 'already inactive'}. "
+                f"Previous consent/approval has been revoked. {count_note}{checkpoint_note} "
+                "Re-adding this ID will require fresh consent and, for groups, fresh "
+                "administrator approval."
+            )
+            return True
+
+        async def on_group_id_lookup(event: Any) -> None:
+            # This global handler inspects text only after authenticating the paired owner.
+            # It is intentionally limited to /yue-id; it never enables or processes the group.
+            try:
+                if getattr(event, "out", False) or not getattr(event, "is_group", False):
+                    return
+                if getattr(event, "sender_id", None) != owner_id:
+                    return
+                message = getattr(event, "message", None)
+                message_date = getattr(message, "date", None)
+                if not isinstance(message_date, datetime) or message_date.tzinfo is None:
+                    return
+                if message_date.astimezone(UTC) < started_at:
+                    return
+                text = str(getattr(event, "raw_text", "") or "").strip()
+                if owner_command_name(text, bot_username=yue_username) != "/yue-id":
+                    return
+                chat_id = getattr(event, "chat_id", None)
+                if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id >= 0:
+                    return
+                group_kind = "supergroup" if getattr(event, "is_channel", False) else "group"
+                await event.reply(
+                    f"Current Telegram {group_kind} ID: {chat_id}\n"
+                    "To add it, send /yue-add-group with this ID in your private chat with Yue. "
+                    "This lookup does not enable processing or approve the group."
+                )
+            except Exception as exc:
+                logger.error("Yue Telegram group ID lookup failed (%s)", type(exc).__name__)
 
         async def on_new_message(event: Any) -> None:
             nonlocal local_notice_shown, provider_notice_shown
@@ -462,6 +671,9 @@ async def run_private_owner_listener(
                         "That message is too long for this pilot. Please send up to "
                         "5,000 characters."
                     )
+                    return
+
+                if await handle_owner_access_command(event, text):
                     return
 
                 command = text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].casefold()
@@ -709,125 +921,109 @@ async def run_private_owner_listener(
         )
         registered_handlers.append(handler)
 
-        allowed_dm_user_ids = parse_id_list(settings.telegram_allowed_dm_user_ids)
-        allowed_dm_user_ids.discard(owner_id)
-        if allowed_dm_user_ids:
-            # Guest DMs always have a provider and service instance separate from the
-            # owner's private conversation. External guest AI requires its own two switches.
-            if settings.telegram_guest_dm_ai_enabled:
-                guest_settings = settings.model_copy(
-                    update={"inference_provider": settings.telegram_guest_dm_provider}
-                )
-            else:
-                guest_settings = settings.model_copy(
-                    update={
-                        "inference_provider": "mock",
-                        "outbound_provider_name": "mock",
-                        "outbound_provider_tier": "local",
-                        "outbound_provider_boundary": "local",
-                    }
-                )
-            guest_provider = create_provider(guest_settings, credential_store=store)
-            expected_guest_provider = (
-                settings.telegram_guest_dm_provider
-                if settings.telegram_guest_dm_ai_enabled
-                else "mock"
+        # Always register both scope handlers. They share the mutable registry-backed
+        # allowlist sets, so owner commands can add the first user/group and update access
+        # immediately without restarting Telethon or broadening access beyond exact IDs.
+        if settings.telegram_guest_dm_ai_enabled:
+            guest_settings = settings.model_copy(
+                update={"inference_provider": settings.telegram_guest_dm_provider}
             )
-            expected_guest_boundary = (
-                "external" if settings.telegram_guest_dm_ai_enabled else "local"
+        else:
+            guest_settings = settings.model_copy(
+                update={
+                    "inference_provider": "mock",
+                    "outbound_provider_name": "mock",
+                    "outbound_provider_tier": "local",
+                    "outbound_provider_boundary": "local",
+                }
             )
-            if (
-                getattr(guest_provider, "provider_id", None) != expected_guest_provider
-                or getattr(guest_provider, "data_boundary", None) != expected_guest_boundary
-            ):
-                raise RuntimeError(
-                    "The guest-DM provider did not match the explicitly selected mode. "
-                    "Yue will not fall back to another provider."
-                )
-            guest_service = ConversationService(
-                settings=guest_settings,
-                database=database,
-                inference=guest_provider,
-            )
-            guest_handler = TelegramGuestDMHandler(
-                settings=guest_settings,
-                owner_id=owner_id,
-                allowed_user_ids=allowed_dm_user_ids,
-                provider=guest_provider,
-                database=database,
-                service=guest_service,
-                local_consents=local_consents,
-                provider_consents=provider_consents,
-                privacy=privacy,
-                started_at=started_at,
-            )
-            client.add_event_handler(
-                guest_handler,
-                events_module.NewMessage(chats=sorted(allowed_dm_user_ids), incoming=True),
-            )
-            registered_handlers.append(guest_handler)
-
-        allowed_group_ids = parse_id_list(
-            settings.telegram_allowed_group_ids,
-            allow_negative=True,
+        guest_provider = create_provider(guest_settings, credential_store=store)
+        expected_guest_provider = (
+            settings.telegram_guest_dm_provider if settings.telegram_guest_dm_ai_enabled else "mock"
         )
-        if any(group_id >= 0 for group_id in allowed_group_ids):
-            raise ValueError("TELEGRAM_ALLOWED_GROUP_IDS must contain negative group IDs only")
-        if allowed_group_ids:
-            # Group inference always has its own provider instance and service. In particular,
-            # disabling local validation must never implicitly expose group content to the
-            # owner's private-chat provider. External group AI needs its separate explicit flag.
-            if settings.telegram_group_ai_enabled:
-                group_settings = settings.model_copy(
-                    update={"inference_provider": settings.telegram_group_provider}
-                )
-            else:
-                group_settings = settings.model_copy(
-                    update={
-                        "inference_provider": "mock",
-                        "outbound_provider_name": "mock",
-                        "outbound_provider_tier": "local",
-                        "outbound_provider_boundary": "local",
-                    }
-                )
-            group_provider = create_provider(group_settings, credential_store=store)
-            expected_group_provider = (
-                settings.telegram_group_provider if settings.telegram_group_ai_enabled else "mock"
+        expected_guest_boundary = "external" if settings.telegram_guest_dm_ai_enabled else "local"
+        if (
+            getattr(guest_provider, "provider_id", None) != expected_guest_provider
+            or getattr(guest_provider, "data_boundary", None) != expected_guest_boundary
+        ):
+            raise RuntimeError(
+                "The guest-DM provider did not match the explicitly selected mode. "
+                "Yue will not fall back to another provider."
             )
-            expected_group_boundary = "external" if settings.telegram_group_ai_enabled else "local"
-            if (
-                getattr(group_provider, "provider_id", None) != expected_group_provider
-                or getattr(group_provider, "data_boundary", None) != expected_group_boundary
-            ):
-                raise RuntimeError(
-                    "The group provider did not match the explicitly selected mode. "
-                    "Yue will not fall back to another provider."
-                )
-            group_provider_for_handler = group_provider
-            group_service_for_handler = ConversationService(
-                settings=group_settings,
-                database=database,
-                inference=group_provider,
+        guest_service = ConversationService(
+            settings=guest_settings,
+            database=database,
+            inference=guest_provider,
+        )
+        guest_handler = TelegramGuestDMHandler(
+            settings=guest_settings,
+            owner_id=owner_id,
+            allowed_user_ids=allowed_dm_user_ids,
+            provider=guest_provider,
+            database=database,
+            service=guest_service,
+            local_consents=local_consents,
+            provider_consents=provider_consents,
+            privacy=privacy,
+            started_at=started_at,
+        )
+        client.add_event_handler(guest_handler, events_module.NewMessage(incoming=True))
+        registered_handlers.append(guest_handler)
+
+        if settings.telegram_group_ai_enabled:
+            group_settings = settings.model_copy(
+                update={"inference_provider": settings.telegram_group_provider}
             )
-            group_handler = TelegramGroupHandler(
-                settings=group_settings,
-                owner_id=owner_id,
-                yue_user_id=int(me.id),
-                yue_username=getattr(me, "username", None),
-                allowed_group_ids=allowed_group_ids,
-                client=client,
-                provider=group_provider_for_handler,
-                database=database,
-                service=group_service_for_handler,
-                groups=group_repository,
-                privacy=privacy,
-                started_at=started_at,
+        else:
+            group_settings = settings.model_copy(
+                update={
+                    "inference_provider": "mock",
+                    "outbound_provider_name": "mock",
+                    "outbound_provider_tier": "local",
+                    "outbound_provider_boundary": "local",
+                }
             )
-            client.add_event_handler(
-                group_handler,
-                events_module.NewMessage(chats=sorted(allowed_group_ids), incoming=True),
+        group_provider = create_provider(group_settings, credential_store=store)
+        expected_group_provider = (
+            settings.telegram_group_provider if settings.telegram_group_ai_enabled else "mock"
+        )
+        expected_group_boundary = "external" if settings.telegram_group_ai_enabled else "local"
+        if (
+            getattr(group_provider, "provider_id", None) != expected_group_provider
+            or getattr(group_provider, "data_boundary", None) != expected_group_boundary
+        ):
+            raise RuntimeError(
+                "The group provider did not match the explicitly selected mode. "
+                "Yue will not fall back to another provider."
             )
-            registered_handlers.append(group_handler)
+        group_service = ConversationService(
+            settings=group_settings,
+            database=database,
+            inference=group_provider,
+        )
+        group_handler = TelegramGroupHandler(
+            settings=group_settings,
+            owner_id=owner_id,
+            yue_user_id=int(me.id),
+            yue_username=yue_username,
+            allowed_group_ids=allowed_group_ids,
+            client=client,
+            provider=group_provider,
+            database=database,
+            service=group_service,
+            groups=group_repository,
+            privacy=privacy,
+            started_at=started_at,
+        )
+        client.add_event_handler(group_handler, events_module.NewMessage(incoming=True))
+        registered_handlers.append(group_handler)
+
+        id_lookup_handler = on_group_id_lookup
+        client.add_event_handler(
+            id_lookup_handler,
+            events_module.NewMessage(incoming=True),
+        )
+        registered_handlers.append(id_lookup_handler)
 
         await client.run_until_disconnected()
     finally:

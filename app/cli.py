@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 
-from app.config import Settings, parse_id_list
+from app.config import Settings
 from app.core.pacing import response_delay_seconds
 from app.core.persona import ConversationAudience
 from app.core.schedule import QuietHours, proactive_message_allowed
@@ -40,6 +40,7 @@ from app.inference.registry import (
 )
 from app.security.migration import export_migration_bundle, import_migration_bundle
 from app.security.vault import VaultError, default_credential_store, load_vault
+from app.telegram.access_registry import TelegramAccessRepository
 from app.telegram.credentials import (
     load_telegram_credentials,
     save_telegram_credentials,
@@ -705,20 +706,36 @@ def _telegram_status() -> None:
         "Telegram single-user permission flag: "
         f"{'enabled' if settings.telegram_ai_policy_cleared else 'disabled'}"
     )
-    allowed_dm_ids = parse_id_list(settings.telegram_allowed_dm_user_ids)
-    allowed_dm_ids.discard(int(paired_owner) if str(paired_owner or "").isdigit() else -1)
-    allowed_group_ids = {
-        group_id
-        for group_id in parse_id_list(settings.telegram_allowed_group_ids, allow_negative=True)
-        if group_id < 0
-    }
+    allowed_dm_count: int | None = None
+    allowed_group_count: int | None = None
+    try:
+        owner_id = int(paired_owner) if paired_owner is not None else 0
+        if owner_id <= 0:
+            raise ValueError("paired owner is not configured")
+
+        async def read_access_counts() -> tuple[int, int]:
+            database = _database(settings)
+            await database.initialize()
+            registry = TelegramAccessRepository(database)
+            snapshot = await registry.import_environment_once(
+                owner_id=owner_id,
+                allowed_dm_user_ids=settings.telegram_allowed_dm_user_ids,
+                allowed_group_ids=settings.telegram_allowed_group_ids,
+            )
+            return len(snapshot.guest_user_ids), len(snapshot.group_ids)
+
+        allowed_dm_count, allowed_group_count = asyncio.run(read_access_counts())
+    except Exception as exc:
+        # Do not claim .env is current after the one-time import: SQLite is authoritative.
+        print(f"Access registry: unavailable ({type(exc).__name__}); counts not shown.")
     print(
         "Owner private chat: selected Gemini text with separate local-storage "
         "and external-AI consent."
     )
     print(
         "Selected guest DMs: "
-        f"{len(allowed_dm_ids)} allowlisted ID(s); individual local consent required; "
+        f"{allowed_dm_count if allowed_dm_count is not None else 'unknown'} allowlisted ID(s); "
+        "individual local consent required; "
         "external-AI consent is required only when guest-DM AI is enabled."
     )
     print(
@@ -731,7 +748,9 @@ def _telegram_status() -> None:
     )
     print(
         "Selected groups: "
-        f"{len(allowed_group_ids)} allowlisted ID(s); administrator approval and "
+        f"{allowed_group_count if allowed_group_count is not None else 'unknown'} "
+        "allowlisted ID(s); "
+        "administrator approval and "
         "individual /yue-enable required."
     )
     print(

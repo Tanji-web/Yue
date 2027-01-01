@@ -138,7 +138,8 @@ class TelegramGuestDMHandler:
     ) -> None:
         self.settings = settings
         self.owner_id = owner_id
-        self.allowed_user_ids = set(allowed_user_ids) - {owner_id}
+        self.allowed_user_ids = allowed_user_ids
+        self.allowed_user_ids.discard(owner_id)
         self.provider = provider
         self.database = database
         self.service = service

@@ -119,6 +119,7 @@ class FakeClient:
         self.handler = None
         self.handlers = []
         self.event_builder = None
+        self.event_builders = []
         self.disconnected = False
 
     async def start(self, **kwargs) -> None:
@@ -134,6 +135,7 @@ class FakeClient:
         self.handler = handler
         self.handlers.append((handler, event))
         self.event_builder = event
+        self.event_builders.append(event)
         if self.pairing_event is not None:
             asyncio.create_task(handler(self.pairing_event))
 
@@ -272,42 +274,36 @@ def _listener(
     created_group_providers = []
     created_group_settings = []
     original_create_provider = runtime.create_provider
-    allowed_guest_ids = {
-        int(item.strip())
-        for item in settings.telegram_allowed_dm_user_ids.split(",")
-        if item.strip()
-    }
-    allowed_guest_ids.discard(settings.telegram_owner_user_id or 200)
-    has_guest_scope = bool(allowed_guest_ids)
-    has_group_scope = bool(settings.telegram_allowed_group_ids.strip())
+    scope_provider_calls = 0
+
+    def create_synthetic_scope_provider(scope_settings, *, credential_store):
+        nonlocal scope_provider_calls
+        scope_provider_calls += 1
+        if scope_provider_calls == 1:
+            selected_override = guest_provider
+            ai_enabled = settings.telegram_guest_dm_ai_enabled
+            created_settings = created_guest_settings
+            created_providers = created_guest_providers
+        elif scope_provider_calls == 2:
+            selected_override = group_provider
+            ai_enabled = settings.telegram_group_ai_enabled
+            created_settings = created_group_settings
+            created_providers = created_group_providers
+        else:
+            return original_create_provider(scope_settings, credential_store=credential_store)
+
+        created_settings.append(scope_settings)
+        if ai_enabled:
+            selected = selected_override or FakeGeminiProvider()
+        else:
+            selected = original_create_provider(scope_settings, credential_store=credential_store)
+        created_providers.append(selected)
+        return selected
 
     def client_factory(*args, **kwargs):
         client = FakeClient(*args, events_to_emit=events, **kwargs)
         clients.append(client)
         return client
-
-    def create_synthetic_scope_provider(scope_settings, *, credential_store):
-        if has_guest_scope and not created_guest_providers:
-            created_guest_settings.append(scope_settings)
-            if settings.telegram_guest_dm_ai_enabled:
-                selected = guest_provider or FakeGeminiProvider()
-            else:
-                selected = original_create_provider(
-                    scope_settings, credential_store=credential_store
-                )
-            created_guest_providers.append(selected)
-            return selected
-        if has_group_scope and not created_group_providers:
-            created_group_settings.append(scope_settings)
-            if settings.telegram_group_ai_enabled:
-                selected = group_provider or FakeGeminiProvider()
-            else:
-                selected = original_create_provider(
-                    scope_settings, credential_store=credential_store
-                )
-            created_group_providers.append(selected)
-            return selected
-        return original_create_provider(scope_settings, credential_store=credential_store)
 
     runtime.create_provider = create_synthetic_scope_provider
 
@@ -404,7 +400,9 @@ def test_private_listener_requires_separate_local_and_external_ai_consents(tmp_p
     assert client.disconnected
     assert client.kwargs["catch_up"] is False
     assert client.kwargs["sequential_updates"] is True
-    assert client.event_builder.kwargs == {"chats": owner_id, "incoming": True}
+    assert any(
+        builder.kwargs == {"chats": owner_id, "incoming": True} for builder in client.event_builders
+    )
     assert provider.closed
     assert provider.privacy_profile is not None
     assert events[0].replies == []
@@ -1689,3 +1687,174 @@ def test_group_ai_provider_mismatch_fails_without_fallback(tmp_path) -> None:
 
     assert owner_provider.calls == []
     assert owner_provider.closed
+
+
+def test_owner_can_add_first_guest_dm_live_without_restarting_listener(tmp_path) -> None:
+    from app.telegram.access_registry import TelegramAccessRepository
+
+    guest_id = 301
+    events = [
+        FakeEvent(
+            sender_id=200,
+            chat_id=200,
+            text=f"/yue-add-dm {guest_id}",
+            message_id=1801,
+        ),
+        FakeEvent(
+            sender_id=guest_id,
+            chat_id=guest_id,
+            text="/start",
+            message_id=1802,
+        ),
+    ]
+    settings = eligible_settings(
+        tmp_path,
+        telegram_guest_dm_ai_enabled=True,
+        telegram_guest_dm_third_party_egress_enabled=True,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+    asyncio.run(database.initialize())
+    asyncio.run(
+        database.save_message(
+            conversation_key=f"guest:telegram:{guest_id}",
+            role="user",
+            content="synthetic pre-registry history must not be reused",
+        )
+    )
+
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "added" in events[0].replies[0]
+    assert (
+        asyncio.run(database.recent_messages(conversation_key=f"guest:telegram:{guest_id}")) == []
+    )
+    assert "allowlisted" in events[1].replies[0]
+    assert owner_provider.calls == []
+    assert asyncio.run(
+        TelegramAccessRepository(database).list_ids(owner_id=200, access_type="guest_dm")
+    ) == (guest_id,)
+
+
+def test_owner_can_identify_unallowlisted_group_and_add_it_from_private_chat(tmp_path) -> None:
+    from app.telegram.access_registry import TelegramAccessRepository
+
+    group_id = -10077001
+    events = [
+        FakeEvent(
+            sender_id=200,
+            chat_id=group_id,
+            text="/yue-id",
+            message_id=1811,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+        FakeEvent(
+            sender_id=200,
+            chat_id=200,
+            text=f"/yue-add-group {group_id}",
+            message_id=1812,
+        ),
+        FakeEvent(
+            sender_id=400,
+            chat_id=group_id,
+            text="/yue-privacy",
+            message_id=1813,
+            is_private=False,
+            is_group=True,
+            is_channel=True,
+        ),
+    ]
+    settings = eligible_settings(tmp_path, telegram_group_ai_enabled=True)
+    database = Database(settings.resolved_database_path(), FakeVault())
+
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert f"Current Telegram supergroup ID: {group_id}" in events[0].replies[0]
+    assert "does not approve the group" in events[1].replies[0]
+    assert "AI-powered Telegram assistant" in events[2].replies[0]
+    assert owner_provider.calls == []
+    assert asyncio.run(
+        TelegramAccessRepository(database).list_ids(owner_id=200, access_type="group")
+    ) == (group_id,)
+
+
+def test_owner_removal_revokes_guest_and_blocks_later_updates_live(tmp_path) -> None:
+    from app.telegram.access_registry import TelegramAccessRepository
+    from app.telegram.consent import TelegramConsentRepository
+
+    guest_id = 303
+    settings = eligible_settings(
+        tmp_path,
+        telegram_allowed_dm_user_ids=str(guest_id),
+        telegram_guest_dm_ai_enabled=True,
+        telegram_guest_dm_third_party_egress_enabled=True,
+    )
+    database = Database(settings.resolved_database_path(), FakeVault())
+
+    async def seed_guest_data() -> None:
+        await database.initialize()
+        consents = TelegramConsentRepository(database)
+        await consents.record_consent(
+            actor_user_id=guest_id,
+            telegram_user_id=guest_id,
+            chat_id=guest_id,
+            chat_type="private",
+            affirmative=True,
+            policy_version="guest-local-policy-1",
+            notice_version="guest-local-gemini-paid-1",
+            source_message_id=1,
+        )
+        await database.save_message(
+            conversation_key=f"guest:telegram:{guest_id}",
+            role="user",
+            content="synthetic existing guest message",
+        )
+
+    asyncio.run(seed_guest_data())
+    events = [
+        FakeEvent(
+            sender_id=200,
+            chat_id=200,
+            text=f"/yue-remove-dm {guest_id}",
+            message_id=1821,
+        ),
+        FakeEvent(
+            sender_id=guest_id,
+            chat_id=guest_id,
+            text="/start",
+            message_id=1822,
+        ),
+    ]
+
+    client, owner_provider = _listener(
+        settings=settings,
+        events=events,
+        store=configured_store(owner_id=200),
+        database=database,
+    )
+
+    assert client.disconnected
+    assert "now blocked" in events[0].replies[0]
+    assert events[1].replies == []
+    assert owner_provider.calls == []
+    remaining = asyncio.run(database.recent_messages(conversation_key=f"guest:telegram:{guest_id}"))
+    assert remaining == []
+    assert (
+        asyncio.run(
+            TelegramAccessRepository(database).list_ids(owner_id=200, access_type="guest_dm")
+        )
+        == ()
+    )

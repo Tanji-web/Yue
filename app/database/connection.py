@@ -197,15 +197,12 @@ class Database:
                 (now, now),
             )
             await db.commit()
-            cursor = await db.execute(
-                "SELECT 1 FROM schema_migrations WHERE version = ? LIMIT 1",
-                (SCHEMA_VERSION,),
-            )
-            migration_applied = await cursor.fetchone() is not None
-            if not migration_applied:
-                # v1.7 replaces the old full-roster prototype with compact, individual
-                # opt-ins. Do not carry old group transcripts or derived memories into
-                # the new consent regime. Preserve owner-private and guest-DM history.
+            # Version 5 performs a one-time cleanup of the older full-roster group
+            # prototype. Keep this migration explicitly keyed to v5 so a future additive
+            # migration never repeats that destructive cleanup on a healthy live database.
+            cursor = await db.execute("SELECT 1 FROM schema_migrations WHERE version = 5 LIMIT 1")
+            group_cleanup_applied = await cursor.fetchone() is not None
+            if not group_cleanup_applied:
                 await db.execute("BEGIN IMMEDIATE")
                 await db.execute(
                     "DELETE FROM memories WHERE id IN ("
@@ -223,10 +220,6 @@ class Database:
                 )
                 await db.execute("DELETE FROM telegram_chat_members")
                 await db.commit()
-                # Truncate the WAL after the one-time group-data purge so deleted
-                # legacy transcript pages are not left in the active WAL file. Do not
-                # mark the migration complete until SQLite confirms the checkpoint;
-                # a later startup will safely repeat the idempotent purge if it is busy.
                 checkpoint = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 checkpoint_row = await checkpoint.fetchone()
                 if checkpoint_row is None or int(checkpoint_row[0]) != 0:
@@ -235,12 +228,22 @@ class Database:
                         "confirm the WAL checkpoint. Restart Yue after other database users close."
                     )
                 await db.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?)",
+                    (now,),
+                )
+                await db.commit()
+
+            cursor = await db.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ? LIMIT 1",
+                (SCHEMA_VERSION,),
+            )
+            if await cursor.fetchone() is None:
+                # Version 6 is additive: the access registry tables were created above.
+                await db.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (SCHEMA_VERSION, now),
                 )
-                await db.commit()
-            else:
-                await db.commit()
+            await db.commit()
 
     async def active_session_id(self) -> int:
         async with self.connection() as db:

@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -168,4 +168,33 @@ CREATE TABLE IF NOT EXISTS telegram_message_origins (
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_message_origins_user_scope
     ON telegram_message_origins(owner_id, chat_id, telegram_user_id, message_id);
+
+-- Version 6: owner-managed access registry. Environment allowlists are imported once;
+-- subsequent changes are managed through authenticated owner commands and persist here.
+CREATE TABLE IF NOT EXISTS telegram_access_registry (
+    owner_id INTEGER NOT NULL CHECK (owner_id > 0),
+    access_type TEXT NOT NULL CHECK (access_type IN ('guest_dm', 'group')),
+    target_id INTEGER NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('environment', 'owner_command')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revoked_at TEXT,
+    PRIMARY KEY (owner_id, access_type, target_id),
+    CHECK (
+        (access_type = 'guest_dm' AND target_id > 0)
+        OR (access_type = 'group' AND target_id < 0)
+    ),
+    CHECK (
+        (status = 'active' AND revoked_at IS NULL)
+        OR (status = 'revoked' AND revoked_at IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_telegram_access_registry_active
+    ON telegram_access_registry(owner_id, access_type, status, target_id);
+
+CREATE TABLE IF NOT EXISTS telegram_access_registry_state (
+    owner_id INTEGER PRIMARY KEY CHECK (owner_id > 0),
+    environment_imported_at TEXT NOT NULL
+);
 """
